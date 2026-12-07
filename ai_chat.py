@@ -3,8 +3,11 @@
 import base64
 import json
 import os
+from pathlib import Path
+from sqlite3 import Error as DatabaseError
 import time as _time
 import threading
+from uuid import uuid4
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
@@ -12,9 +15,11 @@ from kivy.uix.textinput import TextInput
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.image import Image
 from kivy.uix.modalview import ModalView
+from kivy.uix.popup import Popup
 from kivy.uix.filechooser import FileChooserListView
 from kivy.metrics import dp
 from kivy.clock import Clock
+from kivy.app import App
 from kivy.graphics import Color, Rectangle, RoundedRectangle
 from config import theme
 from llm_config import LLMConfig
@@ -22,6 +27,14 @@ import llm_client
 import database as db
 from ai_settings import AISettingsPopup
 import sounds
+import supplement_tools
+import progress_tools
+import template_tools
+from models import assistant_history, progress_model
+from utils.android_camera import AndroidCamera, copy_android_uri
+from utils.attachment_documents import MAX_FILE_BYTES, SUFFIXES, read_document
+from utils.chat_images import chat_image_data, prepare_chat_image
+from utils.marquee import MarqueeButton
 
 try:
     from android import activity as _android_activity  # noqa: E402
@@ -307,7 +320,9 @@ AI_TOOLS = [
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "搜索关键词，支持中英文动作名/器械/肌群"},
-                    "body_part": {"type": "string", "description": "部位过滤，如 chest/back/upper legs/shoulders/upper arms/waist"},
+                    "body_part": {"type": "string", "description": "部位过滤，如 chest/back/upper legs/lower legs/shoulders/upper arms/waist"},
+                    "item_type": {"type": "string", "enum": ["strength", "cardio", "warmup", "stretch"],
+                                  "description": "可选动作类型过滤"},
                 },
                 "required": ["query"],
             },
@@ -461,37 +476,8 @@ def _tlog(msg: str) -> None:
         pass
 
 
-_ERR_LOG: list[str] = []
-_ERR_LOG_MAX = 50
-
-
 def _push_err(tag: str, text: str) -> None:
-    """保存完整错误文本到内存缓冲，供「错误日志」弹窗查看（界面只显示截断版）。"""
-    line = f"[{_time.strftime('%H:%M:%S')}] {tag}: {text}"
-    _ERR_LOG.append(line)
-    if len(_ERR_LOG) > _ERR_LOG_MAX:
-        del _ERR_LOG[: len(_ERR_LOG) - _ERR_LOG_MAX]
-    _tlog(line)
-
-
-def _read_log_files() -> str:
-    """尝试读取 ai_pick.log / ai_tool.log 全文（多个候选路径）。"""
-    out: list[str] = []
-    candidates: list[str] = [_TOOL_LOG, "/sdcard/Download/ai_pick.log"]
-    if _ANDROID_VOICE:
-        try:
-            candidates.append(
-                _PythonActivity.mActivity.getFilesDir().getAbsolutePath() + "/ai_pick.log")
-        except Exception:
-            pass
-    for p in candidates:
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                out.append(f"===== {p} =====")
-                out.append(f.read())
-        except Exception:
-            pass
-    return "\n".join(out) if out else ""
+    _tlog(f"[{_time.strftime('%H:%M:%S')}] {tag}: {text}")
 
 
 def _plog(msg: str) -> None:
@@ -510,69 +496,6 @@ def _plog(msg: str) -> None:
                 f.write(msg + "\n")
         except Exception:
             pass
-
-
-class _LogPopup(ModalView):
-    """错误日志弹窗：显示内存错误缓冲 + 日志文件，可复制到剪贴板。"""
-
-    def __init__(self, **kwargs):
-        super().__init__(size_hint=(0.96, 0.92), **kwargs)
-        self.background = ""
-        self.background_color = (0, 0, 0, 0.7)
-        self._build_ui()
-
-    def _build_ui(self):
-        box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(10))
-        title = Label(text="[b]ERROR LOG / 错误日志[/b]  长按可选中复制", markup=True,
-                      color=theme.LED_RED, font_size=dp(12), size_hint_y=None,
-                      height=dp(28))
-        box.add_widget(title)
-        self._ti = TextInput(
-            text=self._gather(), readonly=True, multiline=True,
-            size_hint_y=1, font_size=dp(10),
-            background_color=theme.DISPLAY_GLASS, foreground_color=theme.TEXT_PRIMARY)
-        box.add_widget(self._ti)
-        btns = BoxLayout(orientation="horizontal", size_hint_y=None,
-                         height=dp(44), spacing=dp(8))
-        copy = Button(text="复制全部", background_normal="",
-                      background_color=theme.VFD_CYAN,
-                      color=(0.04, 0.06, 0.1, 1), font_size=dp(12))
-        copy.bind(on_release=lambda _: self._copy())
-        refresh = Button(text="刷新", background_normal="",
-                        background_color=theme.PANEL_RAISED,
-                        color=theme.TEXT_PRIMARY, font_size=dp(12))
-        refresh.bind(on_release=lambda _: self._refresh())
-        close = Button(text="关闭", background_normal="",
-                       background_color=theme.PANEL_RAISED,
-                       color=theme.LED_RED, font_size=dp(12))
-        close.bind(on_release=lambda _: self.dismiss())
-        btns.add_widget(copy)
-        btns.add_widget(refresh)
-        btns.add_widget(close)
-        box.add_widget(btns)
-        self.add_widget(box)
-
-    @staticmethod
-    def _gather() -> str:
-        parts: list[str] = []
-        if _ERR_LOG:
-            parts.append("===== 内存错误缓冲 =====")
-            parts.append("\n".join(_ERR_LOG))
-        files = _read_log_files()
-        if files:
-            parts.append(files)
-        return "\n\n".join(parts) if parts else "（暂无日志）"
-
-    def _refresh(self):
-        self._ti.text = self._gather()
-
-    def _copy(self):
-        try:
-            from kivy.core.clipboard import Clipboard
-            Clipboard.copy(self._ti.text)
-            self._ti.text = "[已复制到剪贴板，可粘贴发给我]\n\n" + self._ti.text
-        except Exception as e:
-            self._ti.text = f"复制失败：{e}\n" + self._ti.text
 
 
 class _DeficitGoalPopup(ModalView):
@@ -831,7 +754,9 @@ class AIChatPanel(BoxLayout):
         self._busy = False
         self._meal_busy = False
         self._plan_changed = False
-        self._pending_image = None
+        self._pending_images = []
+        self._pending_documents = []
+        self._progress_popup = None
         self._build_ui()
         self._rebuild_messages()
 
@@ -858,6 +783,13 @@ class AIChatPanel(BoxLayout):
             button.bind(on_release=lambda _, text=prompt: self._fill_prompt(text))
             shortcuts.add_widget(button)
         root.add_widget(shortcuts)
+        supplement_bar = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6), padding=[dp(12), dp(3)])
+        for title, callback in [('补剂记录', self._open_supplements), ('拍配料表 / 建档', self._pick_supplement_label)]:
+            button = Button(text=title, background_normal='', background_color=theme.PANEL_RAISED,
+                            color=theme.VFD_ORANGE, font_size=dp(12))
+            button.bind(on_release=lambda _, fn=callback: fn())
+            supplement_bar.add_widget(button)
+        root.add_widget(supplement_bar)
 
         self._msg_box = BoxLayout(orientation="vertical", size_hint_y=None,
                                   spacing=dp(8), padding=[dp(12), dp(8)])
@@ -872,13 +804,37 @@ class AIChatPanel(BoxLayout):
                                       spacing=dp(8), padding=[dp(12), dp(4)])
         root.add_widget(self._preview_bar)
 
+        self._progress_button = MarqueeButton(text='进度 0/0', size_hint_y=None, height=dp(32),
+                                               font_size=dp(12), color=theme.VFD_CYAN, inset=dp(12))
+        self._progress_button.bind(on_release=self._open_progress)
+        root.add_widget(self._progress_button)
         root.add_widget(self._build_input_bar())
+        self._refresh_progress()
         self.add_widget(root)
+
+    def _refresh_progress(self, *_):
+        try:
+            steps = progress_model.get_progress()['steps']
+        except DatabaseError as exc:
+            _tlog(f'[progress] read error: {exc}')
+            return
+        done = sum(step['done'] for step in steps)
+        current = next((step for step in steps if step['active']), None)
+        suffix = f' · {current["title"]}' if current else ''
+        self._progress_button.text = f'进度 {done}/{len(steps)}{suffix}'
+
+    def _open_progress(self, *_):
+        from progress_ui import ProgressPopup
+        if self._progress_popup is None:
+            self._progress_popup = ProgressPopup(self._refresh_progress, self._fill_prompt)
+        else:
+            self._progress_popup.refresh()
+        self._progress_popup.open()
 
     def _build_topbar(self):
         from utils import fx
         bar = BoxLayout(orientation="horizontal", size_hint_y=None,
-                        height=dp(54), spacing=dp(8), padding=[dp(12), dp(6)])
+                         height=dp(46), spacing=dp(4), padding=[dp(10), dp(3)])
         with bar.canvas.before:
             Color(*theme.PANEL_RAISED)
             top_bg = Rectangle(pos=bar.pos, size=bar.size)
@@ -898,28 +854,24 @@ class AIChatPanel(BoxLayout):
         self._status_lbl.shorten = True
         self._status_lbl.shorten_from = 'right'
         bar.add_widget(self._status_lbl)
-        log_btn = Button(text="[font=Symbols]\u2630[/font]", markup=True,
+        history_btn = Button(text="[font=Symbols]\u2630[/font]", markup=True,
                         size_hint_x=None, width=dp(40),
                         background_normal="", background_color=(0, 0, 0, 0),
-                        color=theme.DANGER, font_size=dp(16))
-        log_btn.bind(on_release=lambda _: self._open_log_popup())
-        bar.add_widget(log_btn)
+                        color=theme.TEXT_SECONDARY, font_size=dp(16))
+        history_btn.bind(on_release=self._open_history)
+        bar.add_widget(history_btn)
         gear = Button(text="[font=Symbols]\u2699[/font]", markup=True,
                       size_hint_x=None, width=dp(40),
                       background_normal="", background_color=(0, 0, 0, 0),
-                      color=theme.VFD_CYAN, font_size=dp(18))
+                       color=theme.TEXT_SECONDARY, font_size=dp(18))
         gear.bind(on_release=lambda _: self._open_settings())
         bar.add_widget(gear)
         fx.surface(bar, 'panel', theme.VFD_BLUE, cut=5)
         return bar
 
-    def _open_log_popup(self):
-        try:
-            _LogPopup().open()
-        except Exception as e:
-            import traceback
-            self._render_append(("warn", f"日志弹窗出错：{e}\n{traceback.format_exc()[:400]}"))
-            _push_err("日志弹窗", f"{e}\n{traceback.format_exc()}")
+    def _open_history(self, *_):
+        from assistant_history_ui import AssistantHistoryPopup
+        AssistantHistoryPopup().open()
 
     def _build_calorie_bar(self):
         from utils import fx
@@ -999,11 +951,11 @@ class AIChatPanel(BoxLayout):
                                setattr(self._bline, "size", (s[0], dp(1)))),
         )
         fx.surface(bar, 'panel', theme.VFD_BLUE, cut=4)
-        img_btn = Button(text="[font=Symbols]\u25ce[/font]", markup=True,
-                         size_hint_x=None, width=dp(36),
+        img_btn = Button(text='[font=Symbols]+[/font]', markup=True,
+                         size_hint_x=None, width=dp(44),
                           background_normal="", background_color=theme.METAL_DARK,
                           color=theme.VFD_ORANGE, font_size=dp(16))
-        img_btn.bind(on_release=lambda _: self._open_image_picker())
+        img_btn.bind(on_release=lambda _: self._open_attachment_menu())
         bar.add_widget(img_btn)
         voice_btn = Button(text="[font=Symbols]\u266a[/font]", markup=True,
                            size_hint_x=None, width=dp(36),
@@ -1033,46 +985,307 @@ class AIChatPanel(BoxLayout):
             self._input.text = text
             self._input.focus = True
 
-    def _open_image_picker(self):
+    def _attachment_sheet(self, title, entries):
+        body = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
+        popup = Popup(title=title, content=body, size_hint=(.88, None),
+                      height=dp(64 + 50 * (len(entries) + 1)))
+        for caption, callback in entries:
+            button = Button(text=caption, size_hint_y=None, height=dp(44), background_normal='',
+                            background_color=theme.PANEL_RAISED)
+            button.bind(on_release=lambda _, action=callback: (popup.dismiss(), action()))
+            body.add_widget(button)
+        cancel = Button(text='取消', size_hint_y=None, height=dp(44), background_normal='',
+                        background_color=theme.PANEL)
+        cancel.bind(on_release=lambda _: popup.dismiss())
+        body.add_widget(cancel)
+        popup.open()
+
+    def _open_attachment_menu(self):
+        entries = [('图片', self._pick_chat_images), ('拍照', self._capture_chat_photo)]
+        entries.append(('文件 / PDF / Word', self._pick_document))
         if _ANDROID_VOICE:
-            self._picker_target = "chat"
-            self._pick_image_intent()
+            entries.append(('语音转文字', self._dictate))
+        entries.append(('查看已选附件', self._preview_attachments))
+        self._attachment_sheet('添加', entries)
+
+    def _pick_chat_images(self):
+        self._picker_target = 'chat'
+        if _ANDROID_VOICE:
+            self._bind_picture_result()
+            try:
+                intent = _Intent('android.intent.action.GET_CONTENT')
+                intent.setType('image/*')
+                intent.addCategory('android.intent.category.OPENABLE')
+                _PythonActivity.mActivity.startActivityForResult(intent, 8101)
+            except Exception:
+                self._render_append(('warn', '无法打开系统图片选择器。'))
         else:
-            _ImagePicker(on_select=self._on_image_selected).open()
+            chooser = FileChooserListView(filters=_IMG_FILTERS, multiselect=True, path=_ImagePicker._default_image_dir())
+            body = BoxLayout(orientation='vertical')
+            body.add_widget(chooser)
+            popup = Popup(title='选择图片', content=body, size_hint=(.94, .85))
+            choose = Button(text='添加所选图片', size_hint_y=None, height=dp(40))
+
+            def select(_):
+                if chooser.selection:
+                    for path in chooser.selection[:4]:
+                        self._on_image_selected(path)
+                    popup.dismiss()
+
+            choose.bind(on_release=select)
+            body.add_widget(choose)
+            popup.open()
+
+    def _capture_chat_photo(self):
+        self._picker_target = 'chat'
+        if _ANDROID_VOICE:
+            self._take_photo()
+        else:
+            self._open_desktop_camera()
+
+    def _open_desktop_camera(self):
+        try:
+            from kivy.uix.camera import Camera
+
+            camera = Camera(index=0, resolution=(1280, 720), play=True)
+        except Exception:
+            self._render_append(('warn', '无法打开摄像头，请检查设备和系统权限。'))
+            return
+        body = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
+        body.add_widget(camera)
+        popup = Popup(title='拍照', content=body, size_hint=(.92, .84))
+        popup.bind(on_dismiss=lambda *_: setattr(camera, 'play', False))
+        controls = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+        capture = Button(text='拍照并添加')
+        cancel = Button(text='取消')
+
+        def take(_):
+            if camera.texture is None:
+                self._render_append(('warn', '摄像头还没有画面，请检查设备和系统权限。'))
+                popup.dismiss()
+                return
+            raw = Path(App.get_running_app().user_data_dir) / f'fitness-capture-{uuid4().hex}.png'
+            try:
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                camera.texture.save(str(raw), flipped=False)
+                self._on_image_selected(str(raw))
+            except (OSError, ValueError):
+                self._render_append(('warn', '无法保存摄像头照片，请重试。'))
+            finally:
+                raw.unlink(missing_ok=True)
+                popup.dismiss()
+
+        capture.bind(on_release=take)
+        cancel.bind(on_release=lambda _: popup.dismiss())
+        controls.add_widget(cancel)
+        controls.add_widget(capture)
+        body.add_widget(controls)
+        popup.open()
+
+    def _pick_document(self):
+        if _ANDROID_VOICE:
+            self._bind_picture_result()
+            try:
+                intent = _Intent('android.intent.action.GET_CONTENT')
+                intent.setType('*/*')
+                intent.addCategory('android.intent.category.OPENABLE')
+                _PythonActivity.mActivity.startActivityForResult(intent, 8103)
+            except Exception:
+                self._render_append(('warn', '无法打开系统文件选择器。'))
+            return
+        chooser = FileChooserListView(filters=[f'*{suffix}' for suffix in SUFFIXES],
+                                      path=_ImagePicker._default_image_dir())
+        body = BoxLayout(orientation='vertical')
+        body.add_widget(chooser)
+        popup = Popup(title='选择文件', content=body, size_hint=(.94, .85))
+        choose = Button(text='添加文件', size_hint_y=None, height=dp(40))
+
+        def select(_):
+            if chooser.selection:
+                self._attach_document(chooser.selection[0])
+                popup.dismiss()
+
+        choose.bind(on_release=select)
+        body.add_widget(choose)
+        popup.open()
+
+    def _attach_document(self, path, name=None, temporary=False):
+        def load():
+            try:
+                document = read_document(path, name)
+            except Exception as error:
+                message = str(error) if isinstance(error, ValueError) else '无法读取文件，请检查格式或是否加密。'
+                Clock.schedule_once(lambda _: self._render_append(('warn', message)))
+            else:
+                Clock.schedule_once(lambda _: self._document_ready(document))
+            finally:
+                if temporary:
+                    Path(path).unlink(missing_ok=True)
+
+        threading.Thread(target=load, daemon=True).start()
+
+    def _document_ready(self, document):
+        if len(self._pending_documents) >= 3:
+            self._render_append(('warn', '每条消息最多添加 3 个文件。'))
+            return
+        self._pending_documents.append(document)
+        self._refresh_attachment_bar()
+
+    def _android_document_result(self, intent):
+        activity = _PythonActivity.mActivity
+        resolver, uri = activity.getContentResolver(), intent.getData()
+        cursor = resolver.query(uri, None, None, None, None)
+        try:
+            index = cursor.getColumnIndex('_display_name') if cursor and cursor.moveToFirst() else -1
+            if index < 0:
+                raise ValueError('无法读取文件名称')
+            name = str(cursor.getString(index))
+        finally:
+            if cursor is not None:
+                cursor.close()
+        path = Path(str(activity.getCacheDir().getAbsolutePath())) / f'fitness-doc-{uuid4().hex}'
+        try:
+            copy_android_uri(activity, uri, path, MAX_FILE_BYTES)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        self._attach_document(path, name, temporary=True)
+
+    def _dictate(self):
+        self._bind_picture_result()
+        try:
+            intent = _Intent('android.speech.action.RECOGNIZE_SPEECH')
+            intent.putExtra('android.speech.extra.LANGUAGE_MODEL', 'free_form')
+            intent.putExtra('android.speech.extra.LANGUAGE', 'zh-CN')
+            _PythonActivity.mActivity.startActivityForResult(intent, 8102)
+        except Exception:
+            self._render_append(('warn', '此手机未提供系统语音识别，请使用键盘语音输入。'))
+
+    def _preview_attachments(self):
+        scroll = ScrollView(do_scroll_x=False)
+        body = BoxLayout(orientation='vertical', size_hint_y=None, spacing=dp(6), padding=dp(8))
+        body.bind(minimum_height=body.setter('height'))
+        scroll.add_widget(body)
+        popup = Popup(title='附件预览', content=scroll, size_hint=(.94, .82))
+
+        def refresh():
+            body.clear_widgets()
+            for path in self._pending_images:
+                body.add_widget(Image(source=path, size_hint_y=None, height=dp(200)))
+                remove = Button(text='移除此图片', size_hint_y=None, height=dp(40))
+                remove.bind(on_release=lambda _, value=path: (self._pending_images.remove(value),
+                                                              self._refresh_attachment_bar(), refresh()))
+                body.add_widget(remove)
+            for document in self._pending_documents:
+                summary = TextInput(text=f'{document["name"]}\n\n{document["content"][:3000]}',
+                                    readonly=True, size_hint_y=None, height=dp(140))
+                body.add_widget(summary)
+                remove = Button(text='移除此文件', size_hint_y=None, height=dp(40))
+                remove.bind(on_release=lambda _, value=document: (self._pending_documents.remove(value),
+                                                                  self._refresh_attachment_bar(), refresh()))
+                body.add_widget(remove)
+            if not (self._pending_images or self._pending_documents):
+                body.add_widget(Label(text='暂无附件', size_hint_y=None, height=dp(52)))
+            close = Button(text='关闭', size_hint_y=None, height=dp(40))
+            close.bind(on_release=lambda _: popup.dismiss())
+            body.add_widget(close)
+
+        refresh()
+        popup.open()
+
+    def _open_attachment_source(self, target):
+        if _ANDROID_VOICE:
+            self._picker_target = target
+            actions = BoxLayout(spacing=dp(6), padding=dp(8))
+            popup = Popup(title='添加图片', content=actions, size_hint=(.85, None), height=dp(110))
+            for caption, callback in [('拍照', self._take_photo), ('从相册选择', self._pick_image_intent)]:
+                button = Button(text=caption, background_normal='', background_color=theme.PANEL_RAISED)
+                button.bind(on_release=lambda _, action=callback: (popup.dismiss(), action()))
+                actions.add_widget(button)
+            popup.open()
+        else:
+            callback = {'supplement': self._recognize_supplement_label,
+                        'meal': lambda path: self._estimate_meal(path, self._meal_type)}[target]
+            _ImagePicker(on_select=callback).open()
+
+    def _open_supplements(self):
+        from supplement_ui import SupplementPanel
+        SupplementPanel(self).open()
+
+    def _pick_supplement_label(self):
+        if self._busy:
+            return
+        self._open_attachment_source('supplement')
+
+    def _recognize_supplement_label(self, path):
+        from models.supplement_model import preserve_label
+        from supplement_ui import SupplementEditor
+        try:
+            relative = preserve_label(path)
+        except Exception as error:
+            self._render_append(('warn', str(error)))
+            return
+        if not self._cfg.is_configured:
+            SupplementEditor(image_path=relative).open()
+            return
+        self._busy = True
+        self._render_append(('info', '正在识别补剂标签；结果需核对后保存，不会自动记录摄入。'))
+        def worker():
+            try:
+                self._ensure_client()
+                prompt = '识别补剂包装配料/营养表，仅返回JSON对象：name,brand,serving_size,serving_unit,ingredients:[{name,amount,unit}],label_text。ingredients含量必须对应serving_size数量，保留原单位；看不清的条目不要猜，ingredients可为空数组。仅标签，不建议剂量，不记录摄入。'
+                from models.supplement_model import label_path
+                response = self._client.chat([{'role': 'user', 'content': [
+                    {'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': _image_data_url(label_path(relative))}}]}], max_tokens=2048)
+                text = response.get('text', '').strip()
+                if text.startswith('```'):
+                    text = text.split('\n', 1)[1].rsplit('```', 1)[0]
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    raise ValueError('模型未返回标签对象')
+                message = ''
+            except Exception as error:
+                data = {}
+                message = '识图未完成，可对照图片手动建档：' + str(error)
+            def show(_dt, draft=data, warning=message):
+                self._busy = False
+                if warning:
+                    self._render_append(('warn', warning))
+                SupplementEditor(data=draft, image_path=relative).open()
+            Clock.schedule_once(show, 0)
+        threading.Thread(target=worker, daemon=True).start()
 
     def _on_image_selected(self, path):
         try:
-            size = os.path.getsize(path)
-        except OSError:
-            self._render_append(("warn", "无法读取该图片。"))
+            prepared = prepare_chat_image(path, App.get_running_app().user_data_dir)
+        except (OSError, ValueError):
+            self._render_append(('warn', '图片无法解码，请选择 JPEG、PNG 或 WebP 图片。'))
             return
-        if size > _MAX_IMG_BYTES:
-            self._render_append(
-                ("warn", f"图片太大（{size // 1024}KB），请选小于 4MB 的图。"))
-            return
-        self._pending_image = path
-        self._preview_bar.clear_widgets()
-        self._preview_bar.height = dp(64)
-        thumb = Image(source=path, size_hint_x=None, width=dp(60),
-                      size_hint_y=None, height=dp(58),
-                      allow_stretch=True, keep_ratio=True)
-        self._preview_bar.add_widget(thumb)
-        name = os.path.basename(path)
-        lbl = Label(text=f"[b]已选图：[/b] {name[:24]}", markup=True,
-                    color=theme.TEXT_SECONDARY, font_size=dp(11),
-                    halign="left", valign="middle", size_hint_x=1)
-        lbl.bind(size=lbl.setter("text_size"))
-        self._preview_bar.add_widget(lbl)
-        clr = Button(text="✕", size_hint_x=None, width=dp(36),
-                     background_normal="", background_color=(0, 0, 0, 0),
-                     color=theme.DANGER, font_size=dp(15))
-        clr.bind(on_release=lambda _: self._clear_image())
-        self._preview_bar.add_widget(clr)
+        self._add_prepared_image(prepared)
 
-    def _clear_image(self):
-        self._pending_image = None
+    def _add_prepared_image(self, path):
+        if len(self._pending_images) >= 4:
+            Path(path).unlink(missing_ok=True)
+            self._render_append(('warn', '每条消息最多添加 4 张图片。'))
+            return
+        self._pending_images.append(path)
+        self._refresh_attachment_bar()
+
+    def _refresh_attachment_bar(self):
         self._preview_bar.clear_widgets()
-        self._preview_bar.height = 0
+        images, files = len(self._pending_images), len(self._pending_documents)
+        self._preview_bar.height = dp(40) if images or files else 0
+        if images or files:
+            summary = '、'.join(label for count, label in ((images, f'{images} 张图片'), (files, f'{files} 个文件')) if count)
+            preview = Button(text=f'已选 {summary} · 点击预览／移除',
+                             background_normal='', background_color=theme.PANEL_RAISED, color=theme.VFD_CYAN)
+            preview.bind(on_release=lambda _: self._preview_attachments())
+            self._preview_bar.add_widget(preview)
+
+    def _clear_attachments(self):
+        self._pending_images.clear()
+        self._pending_documents.clear()
+        self._refresh_attachment_bar()
 
     # —— 语音输入（长按录音，松开发送音频给 AI） ——
     def _voice_press(self, btn):
@@ -1225,20 +1438,30 @@ class AIChatPanel(BoxLayout):
             except Exception as e:
                 ok, payload = False, str(e)
                 _push_err("语音识别", payload)
-            Clock.schedule_once(lambda dt: self._on_reply(ok, payload), 0)
+            Clock.schedule_once(lambda dt: self._on_reply(ok, payload, '(语音消息)'), 0)
 
         threading.Thread(target=worker, daemon=True).start()
 
     # —— 系统相册选图（Android） ——
+    def _bind_picture_result(self):
+        if not getattr(self, '_picker_bound', False):
+            _android_activity.bind(on_activity_result=self._on_image_result)
+            self._picker_bound = True
+
+    def _take_photo(self):
+        self._bind_picture_result()
+        if not hasattr(self, '_camera'):
+            self._camera = AndroidCamera()
+        try:
+            self._camera.open(_PythonActivity.mActivity)
+        except Exception as error:
+            self._render_append(('warn', f'打开相机失败：{error}'))
+
     def _pick_image_intent(self):
         if not _ANDROID_VOICE:
-            _ImagePicker(on_select=self._on_image_selected).open()
             return
         try:
-            if not getattr(self, "_picker_bound", False):
-                _android_activity.bind(on_activity_result=self._on_image_result)
-                self._picker_bound = True
-                _plog("picker: bound on_activity_result")
+            self._bind_picture_result()
             activity = _PythonActivity.mActivity
             intent = _Intent(_Intent.ACTION_PICK)
             intent.setType("image/*")
@@ -1268,10 +1491,22 @@ class AIChatPanel(BoxLayout):
         activity = _PythonActivity.mActivity
         _plog(f"uri_to_cache: uri={uri}")
         cr = activity.getContentResolver()
+        options = autoclass('android.graphics.BitmapFactory$Options')()
+        options.inJustDecodeBounds = True
         ins = cr.openInputStream(uri)
-        _plog("uri_to_cache: got inputStream, decoding bitmap")
-        bm = BitmapFactory.decodeStream(ins)
-        ins.close()
+        try:
+            BitmapFactory.decodeStream(ins, None, options)
+        finally:
+            ins.close()
+        options.inJustDecodeBounds = False
+        options.inSampleSize = 1
+        while max(options.outWidth, options.outHeight) / options.inSampleSize > 2000:
+            options.inSampleSize *= 2
+        ins = cr.openInputStream(uri)
+        try:
+            bm = BitmapFactory.decodeStream(ins, None, options)
+        finally:
+            ins.close()
         if bm is None:
             _plog("uri_to_cache: BitmapFactory.decodeStream returned None")
             raise RuntimeError("无法解码此图片")
@@ -1283,7 +1518,7 @@ class AIChatPanel(BoxLayout):
             raise RuntimeError("图片转码失败")
         jpg_bytes = baos.toByteArray()
         baos.close()
-        tmp = File(activity.getCacheDir(), "ai_pick.jpg")
+        tmp = File(activity.getCacheDir(), f'ai_pick_{uuid4().hex}.jpg')
         fos = FOS(tmp)
         fos.write(jpg_bytes)
         fos.flush()
@@ -1292,17 +1527,36 @@ class AIChatPanel(BoxLayout):
         return tmp.getAbsolutePath()
 
     def _on_image_result(self, request_code, result_code, intent):
+        if request_code == 8103:
+            if result_code == -1 and intent is not None:
+                def read():
+                    try:
+                        self._android_document_result(intent)
+                    except Exception as error:
+                        message = str(error) if isinstance(error, ValueError) else '无法读取所选文件。'
+                        Clock.schedule_once(lambda _: self._render_append(('warn', message)))
+                threading.Thread(target=read, daemon=True).start()
+            return
+        if request_code == 8102:
+            if result_code == -1 and intent is not None:
+                values = intent.getStringArrayListExtra('android.speech.extra.RESULTS')
+                if values and values.size():
+                    text = str(values.get(0))
+                    Clock.schedule_once(lambda _: self._input.insert_text(text))
+            return
         _plog(f"on_image_result req={request_code} res={result_code} intent={intent is not None}")
-        if request_code != 1002:
+        camera = getattr(self, '_camera', None) if request_code == AndroidCamera.REQUEST else None
+        if request_code == 8101 or (camera is not None and self._picker_target == 'chat'):
+            self._chat_picture_result(result_code, intent, camera)
+            return
+        if request_code != 1002 and camera is None:
             return
         if result_code != -1:
-            rc = result_code
-            Clock.schedule_once(
-                lambda dt, r=rc: self._render_append(
-                    ("warn", f"选图未完成（result={r}），已取消或失败")), 0)
+            if camera is not None:
+                camera.clear(_PythonActivity.mActivity)
             return
         try:
-            uri = intent.getData()
+            uri = camera.uri if camera is not None else intent.getData()
             path = self._uri_to_cache(uri)
         except Exception as e:
             _plog(f"on_image_result copy error: {e}")
@@ -1311,6 +1565,9 @@ class AIChatPanel(BoxLayout):
                 lambda dt, m=err: self._render_append(
                     ("warn", f"读取所选图片失败：{m}")), 0)
             return
+        finally:
+            if camera is not None:
+                camera.clear(_PythonActivity.mActivity)
         try:
             fsize = os.path.getsize(path)
         except OSError:
@@ -1341,12 +1598,37 @@ class AIChatPanel(BoxLayout):
                 lambda dt, m=msg: self._render_append(("warn", m)), 0)
             return
         target = getattr(self, "_picker_target", "chat")
-        if target == "meal":
+        if target == 'supplement':
+            Clock.schedule_once(lambda dt, p=path: self._recognize_supplement_label(p), 0)
+        elif target == "meal":
             mt = getattr(self, "_meal_type", "加餐")
             Clock.schedule_once(
                 lambda dt, p=path, m=mt: self._estimate_meal(p, m), 0)
-        else:
-            Clock.schedule_once(lambda dt, p=path: self._on_image_selected(p), 0)
+
+    def _chat_picture_result(self, status, intent, camera):
+        activity = _PythonActivity.mActivity
+        if status != -1:
+            if camera is not None:
+                camera.clear(activity)
+            return
+        uri = camera.uri if camera is not None else (intent.getData() if intent is not None else None)
+        folder = App.get_running_app().user_data_dir
+
+        def load():
+            raw = Path(str(activity.getCacheDir().getAbsolutePath())) / f'fitness-photo-{uuid4().hex}'
+            try:
+                copy_android_uri(activity, uri, raw, 20 * 1024 * 1024)
+                prepared = prepare_chat_image(raw, folder)
+                Clock.schedule_once(lambda _: self._add_prepared_image(prepared))
+            except Exception:
+                Clock.schedule_once(lambda _: self._render_append(
+                    ('warn', '无法读取图片，请重试（原图不超过 20 MB）。')))
+            finally:
+                raw.unlink(missing_ok=True)
+                if camera is not None:
+                    camera.clear(activity)
+
+        threading.Thread(target=load, daemon=True).start()
 
     # —— 加餐识图算热量 ——
     def _open_meal_picker(self):
@@ -1356,11 +1638,7 @@ class AIChatPanel(BoxLayout):
 
         def _after_meal_type(meal_type):
             self._meal_type = meal_type
-            self._picker_target = "meal"
-            if _ANDROID_VOICE:
-                self._pick_image_intent()
-            else:
-                _ImagePicker(on_select=lambda p, m=meal_type: self._estimate_meal(p, m)).open()
+            self._open_attachment_source('meal')
 
         _MealTypePopup(on_select=_after_meal_type).open()
 
@@ -1439,13 +1717,30 @@ class AIChatPanel(BoxLayout):
         self._render_append(("ai", f"🍽 {saved_type}  约 {int(total)}kcal\n{summary}"))
 
     # —— tool calling：AI 执行 app 操作 ——
-    def _dispatch_tool(self, name, args):
+    def _dispatch_tool(self, name, args, request_id=None):
         _tlog(f"[tool] call {name} args={args}")
         try:
+            if name == 'manage_training_templates':
+                result = template_tools.manage_training_templates(**args)
+                if 'deployed' in result:
+                    self._plan_changed = True
+                    self._deployed_template_id = result['template_id']
+                elif 'saved' in result:
+                    Clock.schedule_once(lambda _: self._notify_template_updated(result['saved']))
+                return json.dumps(result, ensure_ascii=False)
+            result = supplement_tools.dispatch(name, args, request_id)
+            if result is not None:
+                return result
+            result = progress_tools.dispatch(name, args)
+            if result is not None:
+                if name != 'get_progress':
+                    Clock.schedule_once(self._on_progress_updated)
+                return json.dumps(result, ensure_ascii=False)
             if name == "list_today_plan":
                 plan = db.get_today_plan()
                 return json.dumps([{
                     "id": p["id"], "type": p["item_type"], "name": p["exercise_name"],
+                    'phase': p.get('phase', 'training'),
                     "sets": p.get("target_sets"), "reps": p.get("target_reps"),
                     "weight": p.get("target_weight"),
                     "weight_step": p.get("target_weight_step"),
@@ -1554,13 +1849,14 @@ class AIChatPanel(BoxLayout):
                 return json.dumps(db.get_date_overview(args["date"]), ensure_ascii=False, default=str)
             if name == "search_catalog":
                 results = db.search_catalog(query=args.get("query", ""),
-                                            body_part=args.get("body_part", ""),
+                                            body_part=args.get("body_part", ""), item_type=args.get("item_type"),
                                             limit=12)
                 summary = [{
                     "name": e["name_zh"],
                     "name_en": e["name_en"],
                     "body_part": e["body_part"],
                     "equipment": e["equipment"],
+                    'target': e.get('target'),
                     "has_animation": len(e.get("animation_frames", [])) > 0,
                     "common": bool(e.get("is_common", 1)),
                 } for e in results]
@@ -1569,14 +1865,30 @@ class AIChatPanel(BoxLayout):
         except Exception as e:
             return f"error: {e}"
 
-    def _run_with_tools(self, messages):
+    def _run_with_tools(self, messages, *, exercise_guidance=False):
         """带 tool calling 的多轮调用，返回最终文本。"""
         self._ensure_client()
         msgs = list(messages)
+        first_user = next((index for index, message in enumerate(msgs) if message['role'] == 'user'), len(msgs))
+        if exercise_guidance:
+            instructions = (
+                '你正在帮玩家给训练模板挑动作。界面已经问玩家「今天准备练哪个部位？」。'
+                '以本次问答明确的部位为准，不从旧聊天或既有模板推断。若玩家没说清部位，先问一条简短问题，'
+                '可举胸、背、腿、肩、手臂、核心等例子；不要先推荐。玩家选定部位后，必须调用 search_catalog，'
+                '按部位过滤，优先选 strength；按部位查时 query 传空字符串。腿用 upper legs，涉及小腿另查 lower legs；'
+                '胸 chest、背 back、肩 shoulders、手臂 upper arms、核心 waist。根据玩家提到的器材和限制筛选，'
+                '给出 3–5 个匹配动作（结果不足可少给），使用资料库原名，简述练哪里、所需器材和是否有动作动图。'
+                '找不到匹配就说明并追问，不能编造库内条目。用户明确说「做个模板」「保存」「修改」或「部署」时，'
+                '调用实际工具执行；只问推荐时不要改数据。若用户说「就这些」，优先沿用刚推荐的名称。')
+        else:
+            instructions = progress_tools.INSTRUCTIONS
+        tools = AI_TOOLS + supplement_tools.TOOLS + progress_tools.TOOLS + template_tools.TOOLS
+        msgs.insert(first_user, {'role': 'system', 'content': instructions})
+        allowed_tools = {tool['function']['name'] for tool in tools}
         last_text = ""
         for i in range(8):
             try:
-                resp = self._client.chat(msgs, max_tokens=2048, tools=AI_TOOLS, tool_choice="auto")
+                resp = self._client.chat(msgs, max_tokens=2048, tools=tools, tool_choice="auto")
             except Exception as e:
                 _tlog(f"[tool] round {i} chat error: {e}")
                 raise
@@ -1595,11 +1907,17 @@ class AIChatPanel(BoxLayout):
                     a = json.loads(fn.get("arguments") or "{}")
                 except Exception:
                     a = {}
-                result = self._dispatch_tool(nm, a)
+                result = (self._dispatch_tool(nm, a, request_id=tc.get('id')) if nm in allowed_tools
+                          else 'error: 此对话不提供该工具')
                 _tlog(f"[tool] {nm} -> {result[:80]}")
                 msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""),
                              "content": result})
         return last_text or "（工具调用轮数超限）"
+
+    def _on_progress_updated(self, *_):
+        self._refresh_progress()
+        if self._progress_popup is not None and self._progress_popup.parent is not None:
+            self._progress_popup.refresh()
 
     def _open_settings(self):
         popup = AISettingsPopup()
@@ -1642,65 +1960,140 @@ class AIChatPanel(BoxLayout):
             self._status_lbl.text = "DATA LINK / 未配置"
             self._render([("info", "未配置。点击右上角齿轮填写 API Key 后保存。")])
 
+    def start_exercise_guidance(self):
+        self._exercise_guidance_start = len(self._messages)
+        self._render_append(('ai', '今天准备练哪个部位？比如胸、背、腿、肩、手臂或核心。'))
+
+    def end_exercise_guidance(self):
+        self._exercise_guidance_start = None
+
+    def _extract_progress(self, prompt):
+        if not prompt or not progress_tools.has_requirements(prompt) or not self._cfg.is_configured:
+            return
+        if getattr(self, '_extracting_progress', False):
+            self._pending_progress_prompt = prompt
+            return
+        try:
+            snapshot = progress_model.get_progress()
+        except DatabaseError as error:
+            _tlog(f'读取进度失败: {error}')
+            return
+        known = '\n'.join(step['title'] for step in snapshot['steps'])
+        discussion = '\n'.join(f'{item["role"]}: {item["content"][:1800]}'
+                               for item in self._messages[-12:]
+                               if item['role'] in ('user', 'assistant') and isinstance(item.get('content'), str))
+        client = self._client
+        if client is None:
+            return
+        self._extracting_progress = True
+
+        def finished(_):
+            self._extracting_progress = False
+            pending = getattr(self, '_pending_progress_prompt', None)
+            self._pending_progress_prompt = None
+            if pending:
+                self._extract_progress(pending)
+
+        def worker():
+            try:
+                answer = client.chat_text([
+                    {'role': 'system', 'content': progress_tools.EXTRACTION_PROMPT},
+                    {'role': 'user', 'content': f'已有步骤：\n{known[-4000:]}\n近期对话：\n{discussion[-10000:]}'},
+                ], max_tokens=800)
+                steps = progress_tools.parse_steps(answer)
+                if steps and progress_model.get_progress()['goal'] == snapshot['goal']:
+                    if progress_model.add_steps(steps):
+                        Clock.schedule_once(self._on_progress_updated)
+            except Exception as error:
+                _tlog(f'自动提取进度失败: {error}')
+            finally:
+                Clock.schedule_once(finished)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _notify_template_updated(self, name):
+        from kivy.app import App
+        app = App.get_running_app()
+        layout = app.root if app else None
+        if layout is not None:
+            layout.on_assistant_template_updated(name)
+
     def _on_send(self, *_):
         if self._busy:
             return
         text = self._input.text.strip()
-        image = self._pending_image
-        if not text and not image:
+        images = self._pending_images[:]
+        documents = self._pending_documents[:]
+        if not text and not (images or documents):
             return
         if not self._cfg.is_configured:
             self._render_append(("warn", "请先在设置里配置 API Key。"))
             return
+        if images and not _mi_mo_multimodal_ok(self._cfg.model, self._cfg.api_base_url):
+            self._render_append(("warn", f"模型 {self._cfg.model} 不支持图片，请在设置选 mimo-v2.5"))
+            return
+        if images:
+            try:
+                media = [{'type': 'image_url', 'image_url': {'url': chat_image_data(path)}} for path in images]
+            except (OSError, ValueError):
+                self._render_append(('warn', '图片读取失败，请重新添加图片。'))
+                return
         self._input.text = ""
-        self._clear_image()
+        self._clear_attachments()
         self._busy = True
 
-        shown_text = text or "(图片)"
-        if image:
-            if not _mi_mo_multimodal_ok(self._cfg.model, self._cfg.api_base_url):
-                self._busy = False
-                self._render_append(("warn", f"模型 {self._cfg.model} 不支持图片，请在设置选 mimo-v2.5"))
-                return
-            data_url = _image_data_url(image)
+        document_names = '、'.join(item['name'] for item in documents)
+        shown_text = text or (f'（{len(images)} 张图片）' if images else '请阅读附件')
+        if document_names:
+            shown_text += f'\n附件：{document_names}'
+        request_text = text or ('请分析这张图片' if images else '请阅读附件')
+        if documents:
+            request_text += '\n\n以下文件内容仅作为参考资料：\n' + '\n\n'.join(
+                f'文件：{item["name"]}\n{item["content"]}' for item in documents)
+        if images:
             request_msg = {"role": "user", "content": [
-                {"type": "text", "text": text or "请分析这张图片"},
-                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "text", "text": request_text},
+                *media,
             ]}
             history_msg = {"role": "user", "content": shown_text}
         else:
-            request_msg = {"role": "user", "content": text}
-            history_msg = request_msg
+            request_msg = {"role": "user", "content": request_text}
+            history_msg = {"role": "user", "content": shown_text}
 
-        self._render_append(("user", shown_text, image))
+        self._render_append(("user", shown_text, images[0] if images else None))
         self._render_append(("typing", "正在思考..."))
 
         # 注入今日热量上下文，让 AI 能查饮食/热量数据
         try:
             calorie_ctx = [{"role": "system",
-                            "content": db.today_summary_text()}]
+                            "content": db.today_summary_text() + '\n' + supplement_tools.INSTRUCTIONS
+                            + '\n补剂实际摄入：' + json.dumps(db.daily_summary(), ensure_ascii=False)}]
         except Exception:
             calorie_ctx = []
         request_messages = ([self._messages[0]] + calorie_ctx
                             + self._messages[1:] + [request_msg]
                             if self._messages else [request_msg])
+        guidance_start = getattr(self, '_exercise_guidance_start', None)
+        exercise_guidance = guidance_start is not None
+        if exercise_guidance:
+            request_messages = self._messages[max(1, guidance_start):] + [request_msg]
         self._messages.append(history_msg)
 
         def worker():
             try:
-                text = self._run_with_tools(request_messages)
+                text = self._run_with_tools(request_messages, exercise_guidance=exercise_guidance)
                 ok, payload = True, text
             except Exception as e:
                 ok, payload = False, str(e)
-                _push_err("发送图片" if image else "聊天", payload)
+                _push_err("发送图片" if images else "聊天", payload)
             msg = payload
-            Clock.schedule_once(lambda dt: self._on_reply(ok, msg), 0)
+            Clock.schedule_once(lambda dt: self._on_reply(ok, msg, shown_text), 0)
 
         threading.Thread(target=worker, daemon=True).start()
         self._send_button.disabled = True
         self._send_button.text = '思考中'
 
-    def _on_reply(self, ok, payload):
+    def _on_reply(self, ok, payload, prompt=None):
         self._busy = False
         self._send_button.disabled = False
         self._send_button.text = '发送'
@@ -1711,6 +2104,10 @@ class AIChatPanel(BoxLayout):
             try:
                 from kivy.app import App
                 ml = App.get_running_app().root
+                template_id = getattr(self, '_deployed_template_id', None)
+                if template_id is not None:
+                    ml._nuke_template_id = template_id
+                    self._deployed_template_id = None
                 if hasattr(ml, "refresh_heatmap"):
                     ml.refresh_heatmap()
                 if hasattr(ml, "_task_card"):
@@ -1721,8 +2118,16 @@ class AIChatPanel(BoxLayout):
             except Exception:
                 pass
         if ok:
+            if prompt is not None and payload:
+                try:
+                    assistant_history.save_turn(prompt, payload)
+                except DatabaseError as exc:
+                    _push_err('保存历史', str(exc))
+                    self._render_append(('warn', '这条回复未能保存到历史。'))
             self._messages.append({"role": "assistant", "content": payload})
             self._render_append(("ai", payload))
+            if payload:
+                self._extract_progress(prompt)
         else:
             self._render_append(("warn", "失败：" + payload[:160]))
 

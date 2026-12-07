@@ -4,6 +4,22 @@ import json
 from config.constants import DB_FILENAME, DEFAULT_TEMPLATES
 from utils.platform import get_db_path
 
+
+def _revise_preset(items, defaults):
+    phases = [item for item in items if item.get('phase') in ('warmup', 'stretch')]
+    previous = {item['name']: item for item in items if item.get('phase') in (None, 'training')}
+    training = []
+    for default in defaults:
+        old = previous.get(default['name'], {})
+        current = dict(default)
+        for key in ('weight', 'exercise_id'):
+            if key in old:
+                current[key] = old[key]
+        training.append(current)
+    return [item for item in phases if item['phase'] == 'warmup'] + training + [
+        item for item in phases if item['phase'] == 'stretch']
+
+
 def get_db():
     conn = sqlite3.connect(get_db_path())
     conn.row_factory = sqlite3.Row
@@ -35,6 +51,9 @@ def init_db():
         CREATE TABLE IF NOT EXISTS workout_templates (
             id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, items TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS template_rotation (
+            id INTEGER PRIMARY KEY CHECK (id = 1), last_template_id INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS daily_plan (
             id INTEGER PRIMARY KEY AUTOINCREMENT, plan_date DATE NOT NULL, item_type TEXT NOT NULL,
@@ -100,6 +119,12 @@ def init_db():
             rest_notified INTEGER NOT NULL DEFAULT 1
         );
     """)
+    from models.supplement_model import init_supplements
+    init_supplements(conn)
+    from models.progress_model import init_progress
+    init_progress(conn)
+    from models.assistant_history import init_history
+    init_history(conn)
     # 确保 user_profile 有默认行
     conn.execute("INSERT OR IGNORE INTO user_profile (id) VALUES (1)")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(daily_plan)").fetchall()]
@@ -120,6 +145,10 @@ def init_db():
             "INTEGER NOT NULL DEFAULT 120"
         )
         conn.commit()
+    if "template_id" not in cols:
+        conn.execute("ALTER TABLE daily_plan ADD COLUMN template_id INTEGER")
+    if "phase" not in cols:
+        conn.execute("ALTER TABLE daily_plan ADD COLUMN phase TEXT NOT NULL DEFAULT 'training'")
     session_cols = {
         row[1] for row in conn.execute("PRAGMA table_info(training_sessions)").fetchall()
     }
@@ -184,6 +213,20 @@ def init_db():
             if name not in existing_names:
                 conn.execute("INSERT INTO workout_templates (name, items) VALUES (?, ?)",
                              (name, json.dumps(items, ensure_ascii=False)))
+    # Apply the revised strength programme once, retaining the template ID and personalized phases.
+    if conn.execute('PRAGMA user_version').fetchone()[0] < 2:
+        defaults_by_name = dict(DEFAULT_TEMPLATES)
+        rows = conn.execute('SELECT id, name, items FROM workout_templates').fetchall()
+        for row in rows:
+            defaults = defaults_by_name.get(row['name'])
+            if not defaults:
+                continue
+            items = json.loads(row['items'])
+            revised = _revise_preset(items, defaults)
+            if revised != items:
+                conn.execute('UPDATE workout_templates SET items = ? WHERE id = ?',
+                             (json.dumps(revised, ensure_ascii=False), row['id']))
+        conn.execute('PRAGMA user_version = 2')
     conn.commit()
     conn.close()
     from models.catalog_model import sync_catalog

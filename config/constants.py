@@ -44,13 +44,32 @@ CARDIO_MET = {
     "爬楼": 8.5, "登山": 7.0, "滑雪": 7.0, "瑜伽": 3.0,
 }
 
+def _preset(*rows):
+    return [{'type': 'strength', 'name': name, 'sets': sets, 'reps': reps,
+             'weight': 0, 'weight_step': 0, 'rep_step': 0}
+            for name, sets, reps in rows]
+
+
+# In deployment order: five essentials, two extensions, one reserve.
 DEFAULT_TEMPLATES = [
-    ("推A", [{"type":"strength","name":"杠铃平板卧推","sets":4,"reps":5,"weight":0,"rep_step":0,"weight_step":5},{"type":"strength","name":"哑铃上斜卧推","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"哑铃侧平举","sets":3,"reps":12,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"绳索三头下压","sets":3,"reps":10,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"面拉","sets":3,"reps":15,"weight":0,"rep_step":0,"weight_step":0}]),
-    ("推B", [{"type":"strength","name":"哑铃上斜卧推","sets":4,"reps":6,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"坐姿杠铃肩推","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"哑铃侧平举","sets":3,"reps":12,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"窄距卧推","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"面拉","sets":3,"reps":15,"weight":0,"rep_step":0,"weight_step":0}]),
-    ("拉A", [{"type":"strength","name":"杠铃划船","sets":4,"reps":5,"weight":0,"rep_step":0,"weight_step":5},{"type":"strength","name":"高位下拉","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"坐姿绳索划船","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"杠铃弯举","sets":3,"reps":10,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"锤式弯举","sets":2,"reps":10,"weight":0,"rep_step":0,"weight_step":0}]),
-    ("拉B", [{"type":"strength","name":"引体向上","sets":4,"reps":5,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"单臂哑铃划船","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"T杆划船","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"上斜哑铃弯举","sets":3,"reps":10,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"反握弯举","sets":2,"reps":12,"weight":0,"rep_step":0,"weight_step":0}]),
-    ("腿A", [{"type":"strength","name":"杠铃深蹲","sets":4,"reps":5,"weight":0,"rep_step":0,"weight_step":5},{"type":"strength","name":"罗马尼亚硬拉","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":5},{"type":"strength","name":"腿举","sets":3,"reps":10,"weight":0,"rep_step":0,"weight_step":5},{"type":"strength","name":"坐姿腿弯举","sets":3,"reps":12,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"站姿提踵","sets":3,"reps":12,"weight":0,"rep_step":0,"weight_step":0}]),
-    ("腿B", [{"type":"strength","name":"传统硬拉","sets":4,"reps":5,"weight":0,"rep_step":0,"weight_step":5},{"type":"strength","name":"保加利亚分腿蹲","sets":3,"reps":8,"weight":0,"rep_step":0,"weight_step":2.5},{"type":"strength","name":"俯卧腿弯举","sets":3,"reps":10,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"高脚杯深蹲","sets":3,"reps":10,"weight":0,"rep_step":0,"weight_step":0},{"type":"strength","name":"坐姿提踵","sets":3,"reps":12,"weight":0,"rep_step":0,"weight_step":0}]),
+    ('推A', _preset(('杠铃平板卧推', 3, 6), ('哑铃上斜卧推', 3, 10),
+                   ('哑铃侧平举', 2, 12), ('哑铃仰卧臂屈伸', 2, 12), ('地面卷腹', 2, 15),
+                   ('哑铃飞鸟', 2, 12), ('死虫式', 2, 10), ('俯卧撑', 2, 12))),
+    ('推B', _preset(('坐姿杠铃肩推', 3, 8), ('哑铃卧推', 3, 10),
+                   ('哑铃侧平举', 2, 15), ('窄距卧推', 2, 10), ('反向卷腹', 2, 12),
+                   ('哑铃上斜飞鸟', 2, 12), ('死虫式', 2, 12), ('哑铃站姿臂屈伸', 2, 12))),
+    ('拉A', _preset(('引体向上', 3, 5), ('杠铃划船', 3, 8), ('哑铃反向飞鸟', 2, 15),
+                   ('杠铃弯举', 2, 10), ('锤式弯举', 2, 12), ('哑铃上斜划船', 2, 12),
+                   ('哑铃集中弯举', 2, 12), ('单臂哑铃划船', 2, 10))),
+    ('拉B', _preset(('单臂哑铃划船', 3, 10), ('反向划船', 3, 8), ('哑铃反向飞鸟', 2, 15),
+                   ('上斜哑铃弯举', 2, 12), ('杠铃反握弯举', 2, 12), ('引体向上', 2, 5),
+                   ('哑铃锤式弯举', 2, 12), ('哑铃上斜划船', 2, 12))),
+    ('腿A', _preset(('杠铃深蹲', 3, 6), ('保加利亚分腿蹲', 2, 10), ('罗马尼亚硬拉', 2, 10),
+                   ('站姿提踵', 2, 15), ('死虫式', 2, 10), ('哑铃台阶上步', 2, 10),
+                   ('杠铃臀桥', 2, 12), ('高脚杯深蹲', 2, 12))),
+    ('腿B', _preset(('罗马尼亚硬拉', 3, 8), ('高脚杯深蹲', 3, 10), ('杠铃臀桥', 2, 12),
+                   ('哑铃后撤弓步', 2, 10), ('站姿提踵', 2, 15), ('哑铃台阶上步', 2, 10),
+                   ('反向卷腹', 2, 12), ('保加利亚分腿蹲', 2, 10))),
 ]
 
 EXERCISE_COLORS = {

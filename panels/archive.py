@@ -1,11 +1,11 @@
 """Exercise reference archive: browsable grid of catalog exercises with guides."""
 
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.uix.image import AsyncImage
-from collections import OrderedDict
 from time import perf_counter
 from kivy.uix.label import Label
 from kivy.uix.widget import Widget
@@ -20,6 +20,8 @@ from utils import fx
 from utils.appearance import state as appearance
 from exercise_catalog_ui import ExerciseDetailPopup
 
+_PAGE_SIZE = 12
+
 _BODY_FILTERS = [
     ("", "全部"),
     ("common", "常用"),
@@ -27,9 +29,11 @@ _BODY_FILTERS = [
     ("back", "背"),
     ("shoulders", "肩"),
     ("upper arms", "手臂"),
+    ("lower arms", "前臂"),
     ("upper legs", "腿"),
     ("lower legs", "小腿"),
     ("waist", "核心"),
+    ("neck", "颈部"),
 ]
 
 _CATEGORY_FILTERS = [
@@ -50,9 +54,10 @@ _EQUIPMENT_LABELS = {
 class ArchiveCard(Widget):
     """Tappable exercise tile showing thumbnail + name, opens the detail popup."""
 
-    def __init__(self, exercise, **kwargs):
+    def __init__(self, exercise, on_select=None, **kwargs):
         super().__init__(size_hint=(1, None), height=dp(132), **kwargs)
         self._exercise = exercise
+        self._on_select = on_select
         self._pressed = False
         with self.canvas.before:
             self._bg_color = Color(*theme.METAL_DARK)
@@ -91,11 +96,12 @@ class ArchiveCard(Widget):
         tag.bind(size=tag.setter("text_size"))
         box.add_widget(tag)
 
-        def apply_theme(*_):
-            box.padding = [dp(7), dp(6)] if appearance.enhanced else [dp(4), dp(4)]
-            box.spacing = dp(3 if appearance.enhanced else 2)
-        appearance.bind(enhanced=apply_theme)
-        apply_theme()
+        appearance.bind(enhanced=self._apply_theme)
+        self._apply_theme()
+
+    def _apply_theme(self, *_):
+        self._box.padding = [dp(7), dp(6)] if appearance.enhanced else [dp(4), dp(4)]
+        self._box.spacing = dp(3 if appearance.enhanced else 2)
 
     def _draw(self, *_):
         self._focus_edge.rectangle = (*self.pos, *self.size)
@@ -127,7 +133,10 @@ class ArchiveCard(Widget):
             self._draw()
             if self.collide_point(*touch.pos):
                 sounds.play_click()
-                ExerciseDetailPopup(exercise_id=self._exercise["id"]).open()
+                if self._on_select is None:
+                    ExerciseDetailPopup(exercise_id=self._exercise["id"]).open()
+                else:
+                    self._on_select(self._exercise)
             return True
         return super().on_touch_up(touch)
 
@@ -135,18 +144,19 @@ class ArchiveCard(Widget):
 class ArchivePanel(BoxLayout):
     """Full-page exercise reference library with body-part/category filters."""
 
-    def __init__(self, main_layout, item_types=None, filters=None, title=None, **kwargs):
+    def __init__(self, main_layout, item_types=None, filters=None, title=None, on_select=None, **kwargs):
         super().__init__(orientation="vertical", spacing=dp(8),
                          padding=[dp(theme.PAGE_MARGIN)] * 4, **kwargs)
         self.main_layout = main_layout
+        self._on_select = on_select
         self._item_types = item_types or ["strength"]
         self._filters = filters or _BODY_FILTERS
         self._active_filter = ""
         self._search_ev = None
         self._render_signature = None
         self._build_event = None
-        self._card_cache = OrderedDict()
         self._pending_rows = []
+        self._page = 0
         fx.chassis(self)
 
         header = BoxLayout(size_hint_y=None, height=dp(26))
@@ -193,10 +203,24 @@ class ArchivePanel(BoxLayout):
         scroll.add_widget(grid)
         self.add_widget(scroll)
 
+        pager = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
+        self._prev = Button(text='上一页', background_normal='', background_color=theme.PANEL_RAISED)
+        self._next = Button(text='下一页', background_normal='', background_color=theme.PANEL_RAISED)
+        self._page_label = Label(text='—', color=theme.VFD_CYAN, font_size=dp(theme.FONT_CAPTION))
+        self._prev.bind(on_release=lambda _: self._change_page(-1))
+        self._next.bind(on_release=lambda _: self._change_page(1))
+        pager.add_widget(self._prev)
+        pager.add_widget(self._page_label)
+        pager.add_widget(self._next)
+        self.add_widget(pager)
+        self._prev.disabled = self._next.disabled = True
+
+    def _change_page(self, step):
+        if self._search_ev is None:
+            self._page = max(0, self._page + step)
         self._refresh()
 
     def _make_filter_btn(self, label, value):
-        from kivy.uix.button import Button
         btn = Button(text=label, size_hint_x=1, height=dp(30),
                      background_normal="", background_color=theme.METAL_DARK,
                      color=theme.TEXT_SECONDARY, font_size=dp(theme.FONT_CAPTION), bold=True)
@@ -212,6 +236,7 @@ class ArchivePanel(BoxLayout):
         if self._active_filter == value:
             return
         self._active_filter = value
+        self._page = 0
         for v, btn in self._filter_btns.items():
             active = v == value
             btn.background_color = theme.VFD_ORANGE if active else theme.METAL_DARK
@@ -220,6 +245,7 @@ class ArchivePanel(BoxLayout):
         self._refresh()
 
     def _on_search_text(self, _instance, _text):
+        self._page = 0
         if self._search_ev:
             Clock.unschedule(self._search_ev)
         self._search_ev = Clock.schedule_once(lambda _dt: self._refresh(), 0.25)
@@ -244,12 +270,21 @@ class ArchivePanel(BoxLayout):
             else (self._active_filter if self._active_filter else "")
         if is_category and not self._active_filter:
             body_part = ""
-        rows = db.search_catalog(query=query, body_part=body_part,
-                                 limit=500, common_only=common_only,
-                                  item_type=item_type, item_types=item_types)
+        filters = dict(query=query, body_part=body_part, common_only=common_only,
+                       item_type=item_type, item_types=item_types)
+        rows, total = db.search_catalog(**filters, limit=_PAGE_SIZE, offset=self._page * _PAGE_SIZE,
+                                        with_total=True)
+        page_count = (total + _PAGE_SIZE - 1) // _PAGE_SIZE
+        if self._page >= max(1, page_count):
+            self._page = max(0, page_count - 1)
+            rows = db.search_catalog(**filters, limit=_PAGE_SIZE, offset=self._page * _PAGE_SIZE)
+        self._count.text = f"{total} ITEMS"
+        self._page_label.text = f'{self._page + 1} / {page_count}' if total else '0 / 0'
+        self._prev.disabled = self._page == 0
+        self._next.disabled = self._page + 1 >= page_count
         # Include ordering and visible metadata so completed exercises can still
         # reorder common entries while unchanged visits preserve every widget.
-        signature = (query, self._active_filter, tuple(
+        signature = (query, self._active_filter, self._page, tuple(
             (ex['id'], ex['name_zh'], ex.get('thumbnail_path'), ex.get('equipment'))
             for ex in rows))
         if signature == self._render_signature:
@@ -258,7 +293,6 @@ class ArchivePanel(BoxLayout):
         if self._build_event is not None:
             self._build_event.cancel()
             self._build_event = None
-        self._count.text = f"{len(rows)} ITEMS"
         self._grid.clear_widgets()
         self._scroll.scroll_y = 1
         self._pending_rows = list(rows)
@@ -279,24 +313,16 @@ class ArchivePanel(BoxLayout):
             self._grid.add_widget(empty)
 
     def _build_batch(self, _dt):
-        """Bound widget work per frame; cached cards are reused across filters."""
+        """Build only the selected page and bound widget work per frame."""
         started = perf_counter()
         count = 0
         while self._build_index < len(self._pending_rows):
             ex = self._pending_rows[self._build_index]
-            key = (ex['id'], ex['name_zh'], ex.get('thumbnail_path'), ex.get('equipment'))
-            card = self._card_cache.pop(key, None)
-            if card is None:
-                card = ArchiveCard(ex)
-            self._card_cache[key] = card
-            self._grid.add_widget(card)
+            self._grid.add_widget(ArchiveCard(ex, on_select=self._on_select))
             self._build_index += 1
             count += 1
             if count >= 6 or perf_counter() - started >= 0.004:
                 break
-        # Bound retained widgets when the packaged catalog grows.
-        while len(self._card_cache) > 500:
-            self._card_cache.popitem(last=False)
         if self._build_index >= len(self._pending_rows):
             self._build_event = None
             return False

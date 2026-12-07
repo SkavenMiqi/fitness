@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 
 from PIL import Image
 
@@ -11,8 +12,7 @@ CATALOG = os.path.join(ROOT, "assets", "catalog")
 DB_PATH = os.path.join(CATALOG, "exercises.db")
 
 
-def main():
-    conn = sqlite3.connect(DB_PATH)
+def convert_pending(conn):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(exercise_catalog)")}
     if "animation_frames_json" not in columns:
         conn.execute(
@@ -24,7 +24,8 @@ def main():
             "ALTER TABLE exercise_catalog ADD COLUMN animation_interval "
             "REAL NOT NULL DEFAULT 0.12"
         )
-    rows = conn.execute("SELECT id, source_id, gif_path FROM exercise_catalog").fetchall()
+    rows = conn.execute("SELECT id, source_id, gif_path FROM exercise_catalog "
+                        "WHERE animation_frames_json = '[]'").fetchall()
     for index, (exercise_id, source_id, gif_path) in enumerate(rows, 1):
         source = os.path.join(ROOT, gif_path.replace("/", os.sep))
         frame_dir = os.path.join(CATALOG, "frames", source_id)
@@ -50,9 +51,12 @@ def main():
         )
         if index % 20 == 0:
             print(f"converted {index}/{len(rows)}", flush=True)
-    conn.commit()
-    conn.close()
     print(f"converted {len(rows)} animations", flush=True)
+
+
+def main():
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        convert_pending(conn)
 
 
 if __name__ == "__main__":

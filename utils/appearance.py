@@ -14,7 +14,7 @@ class Appearance(EventDispatcher):
         super().__init__()
         try:
             with open(self.path, encoding='utf-8') as stream:
-                self.enhanced = json.load(stream).get('theme', 'enhanced') != 'classic'
+                self.enhanced = json.load(stream).get('theme', 'enhanced') == 'enhanced'
         except (OSError, ValueError, AttributeError):
             pass
 

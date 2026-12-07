@@ -71,13 +71,16 @@ def sync_catalog():
 
 
 def search_catalog(query="", body_part="", limit=100, common_only=False,
-                   item_type=None, item_types=None):
+                   item_type=None, item_types=None, *, offset=0, with_total=False, curated_only=False):
+    """Return matching exercises, or (exercises, total) for a paginated caller."""
     conn = get_db()
     conditions = ["enabled = 1"]
     values = []
     if common_only:
         # 常用 = 用户通过模板训练完成过的动作，按最近使用排序
         conditions.append("id IN (SELECT exercise_id FROM exercise_usage)")
+    if curated_only:
+        conditions.append('is_common = 1')
     if query:
         conditions.append("(name_zh LIKE ? OR name_en LIKE ? OR equipment LIKE ? OR target LIKE ?)")
         like = f"%{query.strip()}%"
@@ -91,15 +94,18 @@ def search_catalog(query="", body_part="", limit=100, common_only=False,
     if body_part:
         conditions.append("body_part = ?")
         values.append(body_part)
-    values.append(limit)
+    where = " AND ".join(conditions)
+    if with_total:
+        total = conn.execute("SELECT COUNT(*) FROM exercise_catalog WHERE " + where, values).fetchone()[0]
     order = ("CASE WHEN id IN (SELECT exercise_id FROM exercise_usage) THEN 0 ELSE 1 END, "
              "(SELECT last_used_at FROM exercise_usage WHERE exercise_id = id) DESC, "
-             "body_part, name_zh")
+             "body_part, name_zh, id")
     rows = conn.execute(
-        "SELECT * FROM exercise_catalog WHERE " + " AND ".join(conditions)
-        + " ORDER BY " + order + " LIMIT ?", values).fetchall()
+        "SELECT * FROM exercise_catalog WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+        (*values, limit, offset)).fetchall()
     conn.close()
-    return [_row_to_dict(row) for row in rows]
+    exercises = [_row_to_dict(row) for row in rows]
+    return (exercises, total) if with_total else exercises
 
 
 def record_exercise_used(exercise_id):

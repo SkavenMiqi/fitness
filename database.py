@@ -23,6 +23,10 @@ from models.calendar_model import (
 from models.exercise_model import get_custom_exercises, add_custom_exercise, delete_custom_exercise
 from models.profile_model import get_profile, set_profile
 from models.meal_model import add_meal, get_today_meals, get_meals_for_date, delete_meal
+from models.supplement_model import (
+    save_supplement, list_supplements, get_supplement, record_intake,
+    daily_intakes, daily_summary, delete_intake, set_schedule, archive_supplement,
+)
 from models.calorie_model import (
     get_bmr, get_tdee, today_intake, today_exercise_burn,
     today_balance, weight_trend, today_summary_text,
