@@ -3,6 +3,7 @@ import os
 import weakref
 
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.button import Button
 from kivy.uix.image import Image
 from kivy.uix.label import Label
@@ -97,7 +98,7 @@ _REST_TIMER = RestTimerController()
 
 
 class BusMeter(Widget):
-    """Clickable between-set recovery timer progress."""
+    """Between-set recovery timer progress and countdown button state."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -122,10 +123,10 @@ class BusMeter(Widget):
         self._progress = progress
         self._complete = complete
         if self.status_label is not None:
-            self.status_label.text = "RST" if remaining is None else str(remaining)
+            self.status_label.text = '' if remaining is None or complete else f'{remaining // 60:02d}:{remaining % 60:02d}'
             self.status_label.color = (theme.LED_GREEN if complete else
-                                       theme.VFD_ORANGE if remaining is not None else
-                                       theme.TEXT_MUTED)
+                                        theme.VFD_ORANGE if remaining is not None else
+                                        theme.VFD_CYAN)
         self._draw()
 
     def on_touch_down(self, touch):
@@ -146,8 +147,9 @@ class BusMeter(Widget):
         self._bg.pos = self.pos
         self._bg.size = self.size
         self._edge.rectangle = (*self.pos, *self.size)
-        gap = dp(2)
-        segment_w = max(dp(2), (self.width - gap * 9 - dp(6)) / len(self._segments))
+        available = max(0, self.width - dp(6))
+        gap = min(dp(2), available / 20)
+        segment_w = (available - gap * 9) / len(self._segments)
         segment_h = max(dp(2), self.height - dp(6))
         x = self.x + dp(3)
         y = self.y + dp(3)
@@ -165,13 +167,37 @@ class BusMeter(Widget):
         pass
 
 
+class CountdownButton(Button):
+    """Small stopwatch key; the remaining time appears beside its icon."""
+
+    def __init__(self, **kwargs):
+        super().__init__(size_hint_x=None, width=dp(22), color=theme.VFD_CYAN, font_size=dp(9),
+                         background_normal='', background_color=theme.METAL_DARK, **kwargs)
+        self.bind(text=self._resize, pos=self._draw, size=self._draw, color=self._draw)
+
+    def _resize(self, *_):
+        self.width = dp(46 if self.text else 22)
+        self.padding = (dp(13 if self.text else 0), 0)
+        self._draw()
+
+    def _draw(self, *_):
+        x = round(self.x + dp(9)) if self.text else round(self.center_x)
+        y = round(self.center_y - dp(1))
+        self.canvas.after.remove_group('stopwatch')
+        with self.canvas.after:
+            Color(*self.color, group='stopwatch')
+            Line(circle=(x, y, dp(4)), width=dp(.7), group='stopwatch')
+            Line(points=(x - dp(1.5), y + dp(6), x + dp(1.5), y + dp(6)), width=dp(.65), group='stopwatch')
+            Line(points=(x, y + dp(2.5), x, y, x + dp(1.6), y - dp(1)), width=dp(.65), group='stopwatch')
+
+
 class SystemBus(BoxLayout):
     """Persistent compact equipment-status group for the right side of TopBar."""
 
     def __init__(self, **kwargs):
         super().__init__(orientation="vertical", size_hint=(None, None),
                          size=(dp(158), dp(44)), padding=[dp(5), dp(3)],
-                         spacing=dp(2), **kwargs)
+                         spacing=dp(1), **kwargs)
         with self.canvas.before:
             Color(*theme.PANEL)
             self._bg = Rectangle(pos=self.pos, size=self.size)
@@ -211,18 +237,24 @@ class SystemBus(BoxLayout):
             rails.add_widget(rail)
         self.add_widget(rails)
 
-        scan_row = BoxLayout(size_hint_y=None, height=dp(11), spacing=dp(4))
-        scan_label = Label(text="RST", color=theme.TEXT_MUTED, font_size=dp(8),
-                           size_hint_x=None, width=dp(24), halign="left", valign="middle")
-        scan_label.bind(size=scan_label.setter("text_size"))
-        scan_row.add_widget(scan_label)
-        meter = BusMeter()
-        meter.status_label = scan_label
+        scan_row = BoxLayout(size_hint_y=None, height=dp(15), spacing=dp(4))
+        countdown = CountdownButton()
+        countdown.bind(on_release=self._start_countdown)
+        scan_row.add_widget(countdown)
+        meter = BusMeter(size_hint_y=None, height=dp(11), pos_hint={'center_y': .5})
+        meter.status_label = countdown
         _REST_TIMER._tick()
         scan_row.add_widget(meter)
         self.add_widget(scan_row)
         self._timer = Clock.schedule_interval(self._refresh_time, 1.0)
         self._refresh_time()
+
+    def _start_countdown(self, *_):
+        if not _REST_TIMER.start_current():
+            from kivy.uix.popup import Popup
+            Popup(title='组间休息倒计时', content=Label(text='请先部署含力量动作的训练计划。',
+                                                       color=theme.TEXT_PRIMARY),
+                  size_hint=(.88, None), height=dp(120)).open()
 
     def _refresh_time(self, *_):
         self._refresh_ai_state()
@@ -298,9 +330,8 @@ class ChannelDisplay(BoxLayout):
         self.bind(pos=self._draw_frame, size=self._draw_frame)
         fx.surface(self, 'glass', theme.VFD_ORANGE, cut=4)
 
-        english, _, chinese = title_text.partition("\n")
         top = BoxLayout(size_hint_y=None, height=dp(10), spacing=dp(4))
-        channel_label = Label(text="ACTIVE CHANNEL", color=theme.VFD_ORANGE,
+        channel_label = Label(text="CHANNEL", color=theme.VFD_ORANGE, shorten=True,
                               font_size=dp(8), halign="left", valign="middle")
         channel_label.bind(size=channel_label.setter("text_size"))
         top.add_widget(channel_label)
@@ -310,11 +341,13 @@ class ChannelDisplay(BoxLayout):
         top.add_widget(self._date_label)
         self.add_widget(top)
 
-        page = Label(text=f"[b]{english} / {chinese or english}[/b]", markup=True,
+        self._page = Label(markup=True,
                      color=theme.TEXT_PRIMARY, font_size=dp(9),
                      size_hint_y=None, height=dp(11), halign="left", valign="middle")
-        page.bind(size=page.setter("text_size"))
-        self.add_widget(page)
+        self._page.bind(size=self._page.setter("text_size"))
+        self._page.shorten = True
+        self.add_widget(self._page)
+        self.set_title(title_text)
         self._schedule = MiniSchedule(size_hint_y=None, height=dp(11))
         self.add_widget(self._schedule)
         self._date_timer = Clock.schedule_interval(self._refresh_date, 60)
@@ -324,6 +357,10 @@ class ChannelDisplay(BoxLayout):
         self._date_label.text = datetime.now().strftime("%Y.%m.%d")
         self._schedule.refresh()
         return True
+
+    def set_title(self, title_text):
+        english, _, chinese = title_text.partition('\n')
+        self._page.text = f'[b]{chinese or english} / {english}[/b]'
 
     def _draw_frame(self, *_):
         self._bg.pos = self.pos
@@ -381,8 +418,8 @@ class MiniSchedule(Widget):
 
 
 class TopBar(BoxLayout):
-    def __init__(self, title_text, on_menu=None, **kwargs):
-        super().__init__(size_hint_y=None, height=dp(54), padding=[dp(8), dp(4)], **kwargs)
+    def __init__(self, title_text, page_selector, **kwargs):
+        super().__init__(size_hint_y=None, height=dp(54), padding=[dp(8), dp(4)], spacing=dp(3), **kwargs)
         with self.canvas.before:
             Color(*theme.CHASSIS)
             self._rect = Rectangle(size=self.size, pos=self.pos)
@@ -392,26 +429,29 @@ class TopBar(BoxLayout):
             self._line = Rectangle(pos=(self.x, self.y), size=(self.width, dp(1)))
         self.bind(size=self._update_rect, pos=self._update_rect)
         fx.surface(self, 'panel', theme.VFD_BLUE, cut=0)
-        if on_menu:
-            burger = HamburgerButton()
-            burger.bind(on_release=lambda _: on_menu())
-            self.add_widget(burger)
         self._channel_display = ChannelDisplay(title_text)
-        self.add_widget(self._channel_display)
-        logo_holder = BoxLayout(size_hint_x=1, padding=[dp(2), dp(3)])
-        from logo_eject import LogoEjectButton
-        logo_holder.add_widget(LogoEjectButton())
-        self.add_widget(logo_holder)
+        self._channel_display.size_hint_y = None
+        self._channel_display.height = dp(44)
+        self._left_mount = AnchorLayout(size_hint_x=None, anchor_x='left')
+        self._left_mount.add_widget(self._channel_display)
+        self.add_widget(self._left_mount)
+        self.add_widget(page_selector)
         self._system_bus = SystemBus()
-        self.add_widget(self._system_bus)
+        self._right_mount = AnchorLayout(size_hint_x=None, anchor_x='right')
+        self._right_mount.add_widget(self._system_bus)
+        self.add_widget(self._right_mount)
         self.bind(width=self._resize_modules)
         self._resize_modules()
 
     def _resize_modules(self, *_):
-        available = max(0, self.width - dp(16))
-        module_width = min(dp(158), max(dp(132), (available - dp(24)) / 2))
+        available = max(0, self.width - dp(22))
+        module_width = min(dp(158), max(0, (available - dp(80)) / 2))
+        self._left_mount.width = self._right_mount.width = module_width
         self._channel_display.width = module_width
         self._system_bus.width = module_width
+
+    def set_title(self, title_text):
+        self._channel_display.set_title(title_text)
 
     def _update_rect(self, *args):
         self._rect.size = self.size

@@ -1,4 +1,6 @@
 from datetime import date
+from contextlib import closing
+from config.constants import get_default_rest_seconds
 from models.database import get_db
 
 def clear_today_plan():
@@ -15,6 +17,32 @@ def add_plan_item(item_type, exercise_name, target_sets=None, target_reps=None,
     conn = get_db()
     conn.execute("INSERT INTO daily_plan (plan_date, item_type, exercise_name, target_sets, target_reps, target_weight, target_weight_step, target_rep_step, target_distance, target_duration, exercise_id, target_rest_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (today, item_type, exercise_name, target_sets, target_reps, target_weight, target_weight_step, target_rep_step, target_distance, target_duration, exercise_id, target_rest_seconds))
     conn.commit(); conn.close()
+
+
+def replace_today_plan(items, *, template_id=None, rotation_template_id=None):
+    if not items:
+        raise ValueError('请至少选择一个动作')
+    today = date.today().isoformat()
+    if rotation_template_id is not None:
+        template_id = rotation_template_id
+    rows = []
+    for item in items:
+        strength = item.get('type') == 'strength'
+        rows.append((today, 'strength' if strength else 'cardio', item['name'],
+                     item.get('sets') if strength else None, item.get('reps') if strength else None,
+                     item.get('weight', 0) if strength else None,
+                     item.get('weight_step', 0) if strength else 0, item.get('rep_step', 0) if strength else 0,
+                     None if strength else item.get('distance'), None if strength else item.get('duration'),
+                     item.get('exercise_id'), item.get('rest_seconds', get_default_rest_seconds(item['name'])) if strength else 120,
+                     template_id, item.get('phase') or 'training'))
+    with closing(get_db()) as conn, conn:
+        conn.execute('DELETE FROM daily_plan WHERE plan_date = ?', (today,))
+        conn.executemany('''INSERT INTO daily_plan (plan_date, item_type, exercise_name, target_sets, target_reps,
+            target_weight, target_weight_step, target_rep_step, target_distance, target_duration, exercise_id,
+            target_rest_seconds, template_id, phase) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', rows)
+        if rotation_template_id is not None:
+            conn.execute('''INSERT INTO template_rotation VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET last_template_id = excluded.last_template_id''', (rotation_template_id,))
 
 def get_today_plan():
     today = date.today().isoformat()

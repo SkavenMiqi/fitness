@@ -1,15 +1,16 @@
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
-from kivy.uix.scrollview import ScrollView
 from kivy.metrics import dp
 from kivy.graphics import Color, Rectangle, Line
 from config import theme
 from config.constants import ENCOURAGEMENTS
 import database as db
-from exercise_catalog_ui import ExerciseDetailPopup
+from exercise_catalog_ui import ExerciseAnimation, ExerciseDetailPopup
 from utils.instrument import MechanicalButton
 from utils import fx
+from utils.appearance import state as appearance
+from utils.rotary import RotaryEncoder
 
 
 def _hex(c):
@@ -37,6 +38,8 @@ class WarmupWidget(BoxLayout):
                          padding=[dp(2), dp(2)], spacing=dp(4), **kwargs)
         self._on_complete = on_complete
         self._current_pid = None
+        self._animation = None
+        self._animation_visible = False
 
         hdr = BoxLayout(size_hint_y=None, height=dp(30))
         self._title = Label(text="[color=ff5500][size=10sp]CURRENT TARGET[/size][/color]\n[b]当前目标[/b]",
@@ -52,18 +55,18 @@ class WarmupWidget(BoxLayout):
         hdr.add_widget(self._count)
         self.add_widget(hdr)
 
-        self._body = ScrollView(size_hint=(1, 1), do_scroll_x=False, do_scroll_y=True)
-        self._body_inner = BoxLayout(orientation="vertical", size_hint_y=None,
-                                     spacing=dp(4))
-        self._body_inner.bind(minimum_height=self._body_inner.setter("height"))
-        self._body.add_widget(self._body_inner)
-        self.add_widget(self._body)
+        self._body_inner = BoxLayout(orientation='vertical', spacing=dp(4))
+        self.add_widget(self._body_inner)
         self.refresh()
+        appearance.bind(enhanced=lambda *_: self.refresh())
 
     def show_warmups_for(self, plan):
         self.refresh()
 
     def refresh(self):
+        if self._animation is not None:
+            self._animation.set_playing(False)
+            self._animation = None
         self._body_inner.clear_widgets()
         plan = db.get_today_plan()
         if not plan:
@@ -94,9 +97,26 @@ class WarmupWidget(BoxLayout):
             return
         self._title.text = "[color=ff5500][size=10sp]CURRENT TARGET[/size][/color]\n[b]当前目标[/b]"
         self._current_pid = current["id"]
-        self._body_inner.add_widget(self._make_card(current))
+        exercise = db.find_catalog_exercise(current.get('exercise_id'), current['exercise_name'])
+        self._body_inner.add_widget(self._make_card(current, exercise))
+        if exercise:
+            self._animation = ExerciseAnimation(exercise)
+        if self._animation is not None and self._animation.source:
+            preview = BoxLayout(padding=dp(3))
+            fx.surface(preview, 'glass', theme.VFD_CYAN, cut=5)
+            preview.add_widget(self._animation)
+            self._body_inner.add_widget(preview)
+            self._animation.set_playing(self._animation_visible)
+        else:
+            self._body_inner.add_widget(Label(text='暂无动作动图', color=theme.TEXT_MUTED,
+                                              font_size=dp(theme.FONT_CAPTION)))
 
-    def _make_card(self, p):
+    def set_animation_visible(self, visible):
+        self._animation_visible = visible
+        if self._animation is not None:
+            self._animation.set_playing(visible)
+
+    def _make_card(self, p, catalog_exercise):
         card = BoxLayout(orientation="vertical", padding=[dp(10), dp(6)], spacing=dp(3),
                          size_hint=(1, None))
         with card.canvas.before:
@@ -122,7 +142,10 @@ class WarmupWidget(BoxLayout):
         card.bind(minimum_height=card.setter("height"))
 
         name = p["exercise_name"]
-        if p["item_type"] == "strength":
+        if p.get('phase') in ('warmup', 'stretch'):
+            tag = '练前热身' if p['phase'] == 'warmup' else '练后拉伸'
+            tag_clr = theme.VFD_CYAN
+        elif p["item_type"] == "strength":
             tag = "力量"
             tag_clr = theme.STRENGTH_ORANGE
         else:
@@ -135,8 +158,6 @@ class WarmupWidget(BoxLayout):
                         halign="left", valign="middle", size_hint_x=1)
         tag_lbl.bind(size=tag_lbl.setter("text_size"))
         tag_row.add_widget(tag_lbl)
-        catalog_exercise = db.find_catalog_exercise(
-            p.get("exercise_id"), p.get("exercise_name"))
         if catalog_exercise:
             info_btn = MechanicalButton(text="ACTION GUIDE\n动作要领", kind="system",
                               size_hint=(None, None), size=(dp(84), dp(28)),
@@ -157,6 +178,9 @@ class WarmupWidget(BoxLayout):
         stepper_row = BoxLayout(orientation="horizontal", size_hint_y=None,
                                 height=dp(50), spacing=dp(6))
         self._make_main_steppers(stepper_row, p, pid)
+        step_controls = None
+        if appearance.enhanced:
+            stepper_row.height = dp(94)
         card.add_widget(stepper_row)
 
         if p["item_type"] == "strength":
@@ -177,9 +201,14 @@ class WarmupWidget(BoxLayout):
             step_controls = BoxLayout(orientation="horizontal", spacing=dp(6),
                                       size_hint_y=None, height=dp(50))
             step_controls.add_widget(self._make_stepper(pid, "target_weight_step",
-                                     float(p.get("target_weight_step") or 0), "kg/组", 0.5))
+                                      float(p.get("target_weight_step") or 0), "kg/组", 0.5,
+                                      min_value=-300, max_value=300))
             step_controls.add_widget(self._make_stepper(pid, "target_rep_step",
-                                     int(p.get("target_rep_step") or 0), "次/组", 1))
+                                      int(p.get("target_rep_step") or 0), "次/组", 1,
+                                      min_value=-50, max_value=50))
+            if appearance.enhanced:
+                step_controls.height = dp(94)
+                step_row.height = dp(116)
             step_row.add_widget(step_controls)
             card.add_widget(step_row)
             self._update_step_preview(p)
@@ -200,6 +229,18 @@ class WarmupWidget(BoxLayout):
         easy_btn.bind(on_release=lambda _: self._complete_with_difficulty(self._current_pid, "easy"))
         done_btns.add_widget(easy_btn)
         card.add_widget(done_btns)
+        if appearance.enhanced:
+            def fit_controls(_, height):
+                # Keep the fixed controls and demo visible on shorter screens.
+                row_height = min(dp(94), max(dp(45), height * .20))
+                stepper_row.height = row_height
+                if step_controls is not None:
+                    step_controls.height = row_height
+                    step_row.height = row_height + dp(22)
+
+            self._body_inner.bind(height=fit_controls)
+            card.bind(parent=lambda _, parent: self._body_inner.unbind(height=fit_controls) if parent is None else None)
+            fit_controls(self._body_inner, self._body_inner.height)
         return card
 
     def _make_main_steppers(self, row, p, pid):
@@ -232,16 +273,23 @@ class WarmupWidget(BoxLayout):
             return
         per = []
         for s in range(sets):
-            gw = w + ws * s
-            gr = reps + rs * s
-            per.append(f"{int(gw)}/{int(gr)}")
+            gw = max(0, w + ws * s)
+            gr = max(0, reps + rs * s)
+            per.append(f"{gw:g}/{int(gr)}")
         lbl.text = "  ".join(per)
 
     def _make_stepper(self, pid, key, value, unit, step=1,
                       min_value=0, max_value=None):
         box = BoxLayout(orientation="vertical", size_hint_x=1, spacing=dp(2))
+        if appearance.enhanced:
+            if key == 'target_sets':
+                min_value, max_value = 0, 12
+            elif key == 'target_reps':
+                min_value, max_value = 0, 20
 
         def fmt(v):
+            if key in ('target_weight_step', 'target_rep_step'):
+                return f"{v:+g} {unit}" if v else f"0 {unit}"
             if step < 1:
                 return f"{v:g} {unit}"
             return f"{int(v)} {unit}"
@@ -261,6 +309,37 @@ class WarmupWidget(BoxLayout):
         val = Label(text=fmt(value), color=theme.TEXT_PRIMARY, font_size=dp(12), bold=True,
                     halign="center", valign="middle", size_hint_y=None, height=dp(18))
         val.bind(size=val.setter("text_size"))
+        if appearance.enhanced:
+            def adjusted(delta):
+                new = value + delta * step
+                new = round(new, 2) if step < 1 else int(new)
+                return min(max_value, max(min_value, new)) if max_value is not None else max(min_value, new)
+
+            def preview(delta):
+                val.text = fmt(adjusted(delta))
+
+            def commit(delta):
+                nonlocal value
+                new = adjusted(delta)
+                if new != value:
+                    db.update_plan_item(pid, **{key: new})
+                    value = new
+                    encoder.value = new
+                    val.text = fmt(new)
+                    if not spring:
+                        encoder.ticks = 0
+                        encoder._draw()
+                    item = next((item for item in db.get_today_plan() if item['id'] == pid), None)
+                    if item:
+                        self._update_step_preview(item)
+
+            box.add_widget(val)
+            spring = key in ('target_weight', 'target_weight_step', 'target_rep_step')
+            encoder = RotaryEncoder(on_preview=preview, on_commit=commit,
+                                    value=value, minimum=min_value,
+                                    maximum=max_value, spring=spring)
+            box.add_widget(encoder)
+            return box
         keys = BoxLayout(orientation="horizontal", spacing=dp(2),
                          size_hint_y=None, height=dp(28))
         down = MechanicalButton(text="−", kind="inset", color=theme.TEXT_MUTED,
@@ -316,8 +395,8 @@ class WarmupWidget(BoxLayout):
                 db.add_strength(
                     exercise_name=item["exercise_name"],
                     sets=1,
-                    reps=reps + rs * s,
-                    weight=weight + ws * s,
+                    reps=max(0, reps + rs * s),
+                    weight=max(0, weight + ws * s),
                     record_date=today,
                     notes="",
                 )

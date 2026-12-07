@@ -1,5 +1,7 @@
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
+from kivy.uix.scrollview import ScrollView
+from kivy.clock import Clock
 from kivy.metrics import dp
 from kivy.graphics import Color, Rectangle, Line
 from kivy.utils import escape_markup
@@ -12,7 +14,7 @@ import database as db
 class TaskCard(BoxLayout):
     def __init__(self, **kwargs):
         super().__init__(orientation="vertical",
-                         size_hint_y=None, height=dp(102),
+                         size_hint_y=None, height=dp(110),
                          padding=[dp(theme.CARD_PADDING), dp(12)],
                          spacing=dp(6), **kwargs)
         with self.canvas.before:
@@ -46,12 +48,16 @@ class TaskCard(BoxLayout):
         self._track.bind(pos=self._redraw_track, size=self._redraw_track)
         self.add_widget(self._track)
 
-        self._sub = Label(text="点击核爆按钮生成计划", color=theme.TEXT_MUTED,
-                           font_size=dp(theme.FONT_CAPTION), halign="left", valign="middle",
-                           markup=True, size_hint_y=None, height=dp(28))
-        self._sub.bind(size=lambda widget, size:
-                       setattr(widget, "text_size", (size[0], None)))
-        self.add_widget(self._sub)
+        self._task_scroll = ScrollView(size_hint_y=None, height=dp(36), do_scroll_x=False,
+                                       scroll_type=['content', 'bars'], bar_width=dp(3),
+                                       bar_color=theme.VFD_CYAN, bar_inactive_color=theme.VFD_CYAN_DIM)
+        self._task_rows = BoxLayout(orientation='vertical', size_hint_y=None, padding=(0, 0, dp(6), 0))
+        self._task_rows.bind(minimum_height=self._task_rows.setter('height'))
+        self._task_scroll.add_widget(self._task_rows)
+        self.add_widget(self._task_scroll)
+        self._task_snapshot = None
+        self._focus_index = 0
+        self._focus_tasks = Clock.create_trigger(self._scroll_to_current)
         self.refresh()
         appearance.bind(enhanced=self._redraw_track)
 
@@ -68,24 +74,29 @@ class TaskCard(BoxLayout):
         self._track.canvas.after.clear()
         segments = 24
         gap = dp(2)
-        segment_w = max(dp(1), (self._track.width - gap * (segments - 1)) / segments)
+        segment_w = (self._track.width - gap * (segments - 1)) / segments
+        height = self._track.height - dp(2)
+        if segment_w <= 0 or height <= 0:
+            return
+        y = self._track.y + dp(1)
         lit = round(self._progress_ratio * segments)
         with self._track.canvas.after:
             for index in range(segments):
-                fx.draw_segment_glow(self._track.canvas.after,
-                    self._track.x + index * (segment_w + gap), self._track.y + dp(1),
-                    segment_w, max(0, self._track.height - dp(2)),
-                    theme.VFD_CYAN if index < lit else theme.VFD_CYAN_DIM,
-                    glow=index < lit)
+                x = self._track.x + index * (segment_w + gap)
+                Color(*(theme.VFD_CYAN if index < lit else theme.VFD_CYAN_DIM))
+                Rectangle(pos=(x, y), size=(segment_w, height))
+                if index < lit and appearance.enhanced:
+                    Color(.75, 1, .96, .42)
+                    Rectangle(pos=(x, y + height - dp(1)), size=(segment_w, dp(1)))
 
     def refresh(self):
         plan = db.get_today_plan()
+        self._refresh_task_rows(plan)
         if not plan:
             self._progress_ratio = 0.0
             self._title.text = "[color=ff5500][size=10sp]MISSION STATUS[/size][/color]\n[b]今日任务[/b]"
             self._count.text = "—"
             self._count.color = theme.TEXT_MUTED
-            self._sub.text = "点击核爆按钮生成计划"
             self._redraw_track()
             return
         total = len(plan)
@@ -94,17 +105,48 @@ class TaskCard(BoxLayout):
         self._count.text = f"{done}/{total}"
         self._count.color = theme.GOLD if done < total else theme.ACCENT_CYAN
         self._title.text = "[color=ff5500][size=10sp]MISSION STATUS[/size][/color]\n[b]今日任务[/b]"
-        gold_hex = "00ffcc"
-        muted_hex = "666f70"
-        parts = []
-        visible = plan[:4]
-        for p in visible:
-            name = escape_markup(str(p["exercise_name"]))
-            if p["completed"]:
-                parts.append(f"[color={gold_hex}]{name}[/color]")
-            else:
-                parts.append(f"[color={muted_hex}]{name}[/color]")
-        remaining = len(plan) - len(visible)
-        suffix = f"  [color=33ccff]+{remaining} 项[/color]" if remaining else ""
-        self._sub.text = "  ".join(parts) + suffix
         self._redraw_track()
+
+    def _refresh_task_rows(self, plan):
+        snapshot = tuple((item['id'], item['exercise_name'], bool(item['completed'])) for item in plan)
+        if snapshot == self._task_snapshot:
+            return
+        self._task_snapshot = snapshot
+        self._task_rows.clear_widgets()
+
+        pending = [index for index, (_, _, done) in enumerate(snapshot) if not done]
+        current = pending[0] if pending else len(snapshot) - 1
+        following = pending[1] if len(pending) > 1 else None
+        self._focus_index = current
+        # If items in between were completed out of order, show the two live targets together.
+        order = list(range(len(snapshot)))
+        if following is not None and following != current + 1:
+            order.remove(following)
+            order.insert(current + 1, following)
+
+        for index in order:
+            _, name, done = snapshot[index]
+            if done:
+                status, color = '完成', '00ffcc'
+            elif index == current:
+                status, color = '当前', '33ccff'
+            elif index == following:
+                status, color = '下一个', 'b7c4c6'
+            else:
+                status, color = '待做', '879395'
+            self._add_task_row(f'[color={color}]{index + 1:02d}  {status}  {escape_markup(str(name))}[/color]')
+        if not snapshot:
+            self._add_task_row('点击核爆按钮生成计划')
+        self._focus_tasks()
+
+    def _add_task_row(self, text):
+        row = Label(text=text, color=theme.TEXT_MUTED, font_size=dp(theme.FONT_CAPTION),
+                    halign='left', valign='middle', markup=True, shorten=True, shorten_from='right',
+                    size_hint_y=None, height=dp(18))
+        row.bind(size=row.setter('text_size'))
+        self._task_rows.add_widget(row)
+
+    def _scroll_to_current(self, _dt):
+        overflow = len(self._task_snapshot) * dp(18) - self._task_scroll.height
+        offset = max(0, self._focus_index) * dp(18)
+        self._task_scroll.scroll_y = 1 - min(1, offset / overflow) if overflow > 0 else 1

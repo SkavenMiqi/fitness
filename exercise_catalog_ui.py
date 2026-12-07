@@ -24,14 +24,36 @@ _EQUIPMENT_LABELS = {
 }
 
 
+class ExerciseAnimation(Image):
+    def __init__(self, exercise, **kwargs):
+        self._frames = [path for entry in exercise.get('animation_frames', [])
+                        if (path := db.resolve_media_path(entry))]
+        source = self._frames[0] if self._frames else db.resolve_media_path(exercise.get('thumbnail_path'))
+        super().__init__(source=source or '', allow_stretch=True, keep_ratio=True, **kwargs)
+        self._interval = max(.04, float(exercise.get('animation_interval') or .12))
+        self._index = 0
+        self._event = None
+
+    def set_playing(self, playing):
+        if playing and len(self._frames) > 1:
+            if self._event is None:
+                self._event = Clock.schedule_interval(self._next_frame, self._interval)
+        elif self._event is not None:
+            self._event.cancel()
+            self._event = None
+
+    def _next_frame(self, _dt):
+        self._index = (self._index + 1) % len(self._frames)
+        self.source = self._frames[self._index]
+
+
 class ExerciseDetailPopup(ModalView):
     def __init__(self, exercise_id=None, exercise_name=None, **kwargs):
         super().__init__(size_hint=(0.94, 0.92), **kwargs)
         self.background = ""
         self.background_color = theme.OVERLAY
         self._exercise = db.find_catalog_exercise(exercise_id, exercise_name)
-        self._animation_event = None
-        self._frame_index = 0
+        self._media = None
         self._build()
 
     def _build(self):
@@ -60,12 +82,8 @@ class ExerciseDetailPopup(ModalView):
         if not ex:
             self.add_widget(root)
             return
-        frame_paths = [
-            db.resolve_media_path(path) for path in ex.get("animation_frames", [])
-        ]
-        self._frames = [path for path in frame_paths if path]
-        media = self._frames[0] if self._frames else db.resolve_media_path(ex["thumbnail_path"])
-        if media:
+        self._media = ExerciseAnimation(ex)
+        if self._media.source:
             media_panel = BoxLayout(size_hint_y=None, height=dp(304), padding=dp(2))
             with media_panel.canvas.before:
                 Color(*theme.DISPLAY_GLASS)
@@ -78,12 +96,8 @@ class ExerciseDetailPopup(ModalView):
                 size=lambda _, s: (setattr(media_bg, "size", s),
                                    setattr(media_border, "rectangle", (media_panel.x, media_panel.y, s[0], s[1]))),
             )
-            self._media = Image(source=media, allow_stretch=True, keep_ratio=True)
             media_panel.add_widget(self._media)
             root.add_widget(media_panel)
-            if len(self._frames) > 1:
-                interval = max(0.04, float(ex.get("animation_interval") or 0.12))
-                self._animation_event = Clock.schedule_interval(self._next_frame, interval)
         meta = Label(
             text=(f"ZONE  {_BODY_LABELS.get(ex['body_part'], ex['body_part'])}    "
                   f"EQUIPMENT  {_EQUIPMENT_LABELS.get(ex['equipment'], ex['equipment'])}\n"
@@ -109,16 +123,10 @@ class ExerciseDetailPopup(ModalView):
         root.add_widget(attribution)
         self.add_widget(root)
 
-    def _next_frame(self, _dt):
-        if not self._frames or not hasattr(self, "_media"):
-            return False
-        self._frame_index = (self._frame_index + 1) % len(self._frames)
-        self._media.source = self._frames[self._frame_index]
-        # Changing source already loads the frame; reload() evicts its cached
-        # texture and forces disk decoding again on every animation cycle.
-        return True
+    def on_pre_open(self):
+        if self._media is not None:
+            self._media.set_playing(True)
 
     def on_dismiss(self):
-        if self._animation_event is not None:
-            self._animation_event.cancel()
-            self._animation_event = None
+        if self._media is not None:
+            self._media.set_playing(False)

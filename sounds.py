@@ -4,6 +4,7 @@ import struct
 import math
 import random
 import tempfile
+import time
 
 from kivy.core.audio import SoundLoader
 from kivy.utils import platform as _platform
@@ -11,6 +12,7 @@ from kivy.utils import platform as _platform
 _CACHE_DIR = None
 _SOUNDS = {}
 _ENABLED = True
+_LAST_ROTARY_TICK = 0.0
 
 
 def _writable_dir():
@@ -51,6 +53,36 @@ def _gen_click(path):
         contact = 0.45 * math.sin(2 * math.pi * 410 * t)
         samples.append(0.48 * env * (metal + contact))
     _write_wav(path, samples, rate)
+
+
+def _gen_rotary_tick(path):
+    rate = 22050
+    rng = random.Random(29)
+    samples = []
+    for i in range(int(rate * 0.018)):
+        t = i / rate
+        contact = 0.55 * math.sin(2 * math.pi * 1850 * t)
+        spring = 0.25 * math.sin(2 * math.pi * 670 * t)
+        samples.append(0.35 * math.exp(-t * 340) *
+                       (contact + spring + 0.2 * rng.uniform(-1, 1)))
+    _write_wav(path, samples, rate)
+
+
+def play_rotary_tick():
+    global _LAST_ROTARY_TICK
+    if not _ENABLED:
+        return
+    now = time.monotonic()
+    if now - _LAST_ROTARY_TICK < 0.025:
+        return
+    _LAST_ROTARY_TICK = now
+    snd = _ensure("rotary_tick", _gen_rotary_tick)
+    if snd:
+        try:
+            snd.stop()
+            snd.play()
+        except Exception:
+            pass
 
 
 def _gen_explosion(path):

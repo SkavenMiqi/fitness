@@ -60,10 +60,10 @@ def _show_crash_dialog_if_needed():
 
 class FitnessApp(App):
     def build(self):
-        Window.clearcolor = (0.07, 0.08, 0.1, 1)
         import traceback, io, sys
         try:
             import theme
+            Window.clearcolor = theme.CHASSIS
             import database as db
             from utils.skin import load_skin
             load_skin()

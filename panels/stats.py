@@ -8,9 +8,11 @@ from kivy.metrics import dp
 from kivy.graphics import Color, Rectangle, Line
 from kivy.core.text import Label as CoreLabel
 from config import theme
+from calendar_widget import CalendarHeatmap
 import database as db
 from utils import fx
 from utils.appearance import state as appearance
+from utils.card import CardHolder
 
 
 class _ModeKey(Button):
@@ -107,6 +109,11 @@ class StatsPanel(BoxLayout):
                      size=lambda w, _: setattr(w._edge, "rectangle", (w.x, w.y, w.width, w.height)))
         imp_btn.bind(on_release=lambda _: self._open_import())
         wt_bar.add_widget(imp_btn)
+        export_btn = Button(text='导出备份', size_hint=(None, None), size=(dp(70), dp(30)),
+                            background_normal='', background_color=theme.METAL_DARK,
+                            color=theme.VFD_CYAN, font_size=dp(theme.FONT_LABEL), bold=True)
+        export_btn.bind(on_release=self._open_export)
+        wt_bar.add_widget(export_btn)
         self._content.add_widget(wt_bar)
         fx.surface(wt_bar, 'glass', theme.VFD_CYAN, cut=4)
 
@@ -119,6 +126,23 @@ class StatsPanel(BoxLayout):
         self._content.add_widget(self._table_box)
         fx.surface(self._table_box, 'glass', theme.VFD_CYAN, cut=4)
 
+        switcher = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(6))
+        self._section_keys = {}
+        for name, label in [('trend', '每日消耗趋势'), ('calendar', '日期日历')]:
+            key = _ModeKey(label, active=name == 'trend')
+            key.bind(on_release=lambda _, selected=name: self._show_section(selected))
+            self._section_keys[name] = key
+            switcher.add_widget(key)
+        self._content.add_widget(switcher)
+
+        self._section = BoxLayout(orientation='vertical', size_hint_y=None)
+        self._section.bind(minimum_height=self._section.setter('height'))
+        self._content.add_widget(self._section)
+        self._calendar = CalendarHeatmap()
+        self._calendar_card = CardHolder(self._calendar, padding=8, style='glass', accent=theme.VFD_CYAN,
+                                         size_hint_y=None, height=dp(312))
+        self._trend = BoxLayout(orientation='vertical', spacing=dp(6), size_hint_y=None)
+        self._trend.bind(minimum_height=self._trend.setter('height'))
         toggle = BoxLayout(size_hint_y=None, height=dp(34), spacing=dp(6))
         self._view_pills = {}
         for mode, label, w in [("week", "本周", 56), ("month", "本月", 56), ("last_month", "上月", 56)]:
@@ -133,24 +157,38 @@ class StatsPanel(BoxLayout):
             p.bind(on_press=lambda _, m=metric: self._set_metric(m))
             self._metric_pills[metric] = p
             toggle.add_widget(p)
-        self._content.add_widget(toggle)
+        self._trend.add_widget(toggle)
 
         self._chart_label = Label(text="每日消耗趋势 (大卡)", color=theme.TEXT_MUTED,
                                    font_size=dp(theme.FONT_CAPTION), size_hint_y=None,
                                    height=dp(18), halign="left", valign="middle")
-        self._content.add_widget(self._chart_label)
-        self.refresh()
-        self._build_chart()
+        self._trend.add_widget(self._chart_label)
+        self._chart = ChartWidget(height=dp(220))
+        self._trend.add_widget(self._chart)
+        self._build_summary()
+        self._show_section('trend')
 
-    def _build_chart(self):
-        if hasattr(self, "_chart") and self._chart.parent:
-            self._chart.parent.remove_widget(self._chart)
-        self._chart = ChartWidget(size_hint_y=None, height=dp(220))
-        self._content.add_widget(self._chart)
-        self.refresh_chart()
+    def _show_section(self, name):
+        section = self._trend if name == 'trend' else self._calendar_card
+        if section.parent is not self._section:
+            self._section.clear_widgets()
+            self._section.add_widget(section)
+        for key, button in self._section_keys.items():
+            button.set_active(key == name)
+        if name == 'trend':
+            self.refresh_chart()
+        else:
+            self.refresh_calendar()
+
+    def refresh_calendar(self):
+        self._calendar.refresh()
 
     def refresh(self):
         self._build_summary()
+        if self._calendar_card.parent is self._section:
+            self.refresh_calendar()
+        else:
+            self.refresh_chart()
 
     def refresh_chart(self):
         today = date.today()
@@ -253,14 +291,12 @@ class StatsPanel(BoxLayout):
         self._view_mode = mode
         for m, p in self._view_pills.items():
             p.set_active(m == mode)
-        self._build_ui()
         self.refresh_chart()
 
     def _set_metric(self, mode):
         self._metric_mode = mode
         for m, p in self._metric_pills.items():
             p.set_active(m == mode)
-        self._build_ui()
         self.refresh_chart()
 
     def _on_weight_change(self, instance, value):
@@ -272,6 +308,33 @@ class StatsPanel(BoxLayout):
     def _open_import(self):
         from import_backup import ImportBackupDialog
         popup = ImportBackupDialog(on_done=lambda: self.refresh())
+        popup.open()
+
+    def _open_export(self, *_):
+        from kivy.uix.popup import Popup
+
+        body = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(8))
+        message = Label(text='导出当前训练、饮食、身体及进度数据？', color=theme.TEXT_PRIMARY)
+        message.bind(size=message.setter('text_size'))
+        body.add_widget(message)
+        actions = BoxLayout(size_hint_y=None, height=dp(40), spacing=dp(6))
+        body.add_widget(actions)
+        popup = Popup(title='导出备份', content=body, size_hint=(.88, .4))
+        confirm = Button(text='导出', background_normal='', background_color=theme.VFD_CYAN_DIM)
+        close = Button(text='取消', background_normal='', background_color=theme.PANEL_RAISED)
+
+        def export(*_):
+            try:
+                message.text = '已导出至：\n' + db.save_backup_file()
+                confirm.disabled = True
+                close.text = '关闭'
+            except Exception as exc:
+                message.text = f'导出失败：{exc}'
+
+        confirm.bind(on_release=export)
+        close.bind(on_release=lambda _: popup.dismiss())
+        actions.add_widget(close)
+        actions.add_widget(confirm)
         popup.open()
 
 

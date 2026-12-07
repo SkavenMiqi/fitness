@@ -7,6 +7,7 @@ exercise_aliases），因为新版本自带这些。
 import json
 import os
 import sqlite3
+import base64
 from datetime import datetime
 
 from models.database import get_db
@@ -24,6 +25,10 @@ EXPORT_TABLES = [
     "custom_exercises",
     "nuke_markers",
     "exercise_usage",
+    "supplements",
+    "supplement_intakes",
+    "assistant_goal",
+    "assistant_steps",
 ]
 
 
@@ -39,6 +44,15 @@ def export_backup_json() -> dict:
     for table in EXPORT_TABLES:
         rows = conn.execute(f"SELECT * FROM {table}").fetchall()
         data["tables"][table] = [dict(r) for r in rows]
+    from models.supplement_model import label_path
+    data['supplement_images'] = {}
+    for row in data['tables'].get('supplements', []):
+        relative = row.get('label_image')
+        if relative:
+            full = label_path(relative)
+            if os.path.isfile(full):
+                with open(full, 'rb') as stream:
+                    data['supplement_images'][relative] = base64.b64encode(stream.read()).decode('ascii')
     conn.close()
     return data
 
@@ -66,6 +80,16 @@ def import_backup_file(source_path) -> dict:
         data = json.load(f)
     if data.get("app") != "fitness":
         raise ValueError("不是本应用的备份文件")
+    from models.supplement_model import label_path
+    for relative, encoded in data.get('supplement_images', {}).items():
+        full = label_path(relative)
+        image = base64.b64decode(encoded, validate=True)
+        if len(image) > 4 * 1024 * 1024:
+            raise ValueError('备份配料表图片过大')
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        if not os.path.exists(full):
+            with open(full, 'wb') as stream:
+                stream.write(image)
     conn = get_db()
     imported = 0
     skipped = 0

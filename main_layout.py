@@ -1,6 +1,8 @@
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.button import Button
 from kivy.uix.label import Label
+from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from kivy.animation import Animation
 from kivy.clock import Clock
@@ -11,13 +13,15 @@ from datetime import date
 import theme
 import database as db
 from topbar import TopBar
-from calendar_widget import CalendarHeatmap
 from panels import ArchivePanel, BodyPanel, StatsPanel
 from panels.archive import _CATEGORY_FILTERS
 from nuke_button import NukeButton
 from nuke_effects import shake_widget, flash_screen, explode_particles
 from battle_report import show_battle_report
-from plan_popup import PlanPopup
+from plan_popup import PlanPopup, choose_training_duration
+from models.template_plan import template_plan
+from models.plan_model import replace_today_plan
+from models.template_model import ROTATION_ORDER, next_training_template
 from warmup_widget import WarmupWidget
 from task_card import TaskCard
 from ai_chat import AIChatPanel
@@ -26,109 +30,7 @@ from utils.instrument import StatusLamp
 from utils import fx
 from utils.appearance import state as appearance
 from utils.platform import get_app_version
-
-
-class PageBar(FloatLayout):
-    def __init__(self, names, sm, **kwargs):
-        super().__init__(size_hint=(None, None), size=(dp(44), dp(200)), pos_hint={"x": 0, "y": 0.08}, **kwargs)
-        self._names = names; self.sm = sm
-        self._touch_start = None; self._dragging = False; self._drag_cur = 0
-        self._touch_uid = None
-        self._wheel_time = 0
-        self.bind(pos=self._draw, size=self._draw)
-        sm.bind(current=self._on_screen_changed)
-        appearance.bind(enhanced=self._draw)
-
-    def _on_screen_changed(self, *_): self._draw()
-
-    def _draw(self, *_):
-        self.canvas.before.clear()
-        n = len(self._names)
-        if n < 2: return
-        try: cur = self._names.index(self.sm.current)
-        except ValueError: cur = 0
-        margin = dp(16); track_w = dp(2); track_h = self.height - margin * 2
-        track_x = self.center_x - track_w / 2; track_y = self.y + margin
-        segment = track_h / (n - 1)
-        with self.canvas.before:
-            inset = dp(9 if appearance.enhanced else 7)
-            Color(*(theme.DISPLAY_GLASS if appearance.enhanced else theme.METAL_DARK))
-            Rectangle(pos=(self.x + inset, self.y), size=(self.width - 2 * inset, self.height))
-            Color(*(theme.BORDER_DIM if appearance.enhanced else theme.METAL))
-            Line(rectangle=(self.x + inset, self.y, self.width - 2 * inset, self.height), width=dp(0.8))
-            Color(*theme.VFD_BLUE_DIM)
-            Rectangle(pos=(track_x, track_y), size=(track_w, track_h))
-            for index in range(n):
-                cy = track_y + index * segment
-                active = index == cur
-                half_width = dp(5 if appearance.enhanced else 7)
-                half_height = dp(2 if appearance.enhanced else 3)
-                # Keep every slot explicit: no shared glow helper may alter the
-                # canvas color/texture state used by the following slot.
-                Color(*(theme.VFD_BLUE if active else theme.VFD_BLUE_DIM))
-                Rectangle(pos=(self.center_x - half_width, cy - half_height),
-                          size=(half_width * 2, half_height * 2))
-                Color(*(theme.VFD_BLUE if active else theme.METAL_DARK))
-                Line(points=(self.center_x + dp(9), cy,
-                             self.center_x + dp(13), cy), width=dp(1))
-
-    def on_touch_down(self, touch):
-        if not self.collide_point(*touch.pos): return False
-        if getattr(touch, 'is_mouse_scrolling', False):
-            import time
-            now = time.monotonic()
-            if now - self._wheel_time >= 0.15:
-                current = self._names.index(self.sm.current)
-                delta = 1 if touch.button == 'scrollup' else -1
-                self._select_index(current + delta)
-                self._wheel_time = now
-            return True
-        if self._touch_uid is not None:
-            return False
-        self._touch_uid = touch.uid
-        self._touch_start = (touch.x, touch.y); self._dragging = False
-        try: self._drag_cur = self._names.index(self.sm.current)
-        except ValueError: self._drag_cur = 0
-        touch.grab(self)
-        return True
-
-    def _select_index(self, index):
-        if not self._names:
-            return
-        index = max(0, min(len(self._names) - 1, index))
-        current = self._names.index(self.sm.current)
-        if index == current:
-            return
-        # Finish an in-flight slide before starting another selection.
-        if self.sm.transition.is_active:
-            self.sm.transition.stop()
-        self.sm.transition.direction = 'up' if index > current else 'down'
-        self.sm.current = self._names[index]
-
-    def on_touch_move(self, touch):
-        if touch.uid != self._touch_uid or self._touch_start is None: return False
-        dy = abs(touch.y - self._touch_start[1])
-        if dy > dp(10): self._dragging = True
-        if self._dragging:
-            spacing = max(dp(20), (self.height - dp(32)) / max(1, len(self._names) - 1))
-            idx = max(0, min(len(self._names) - 1,
-                            self._drag_cur + round((touch.y - self._touch_start[1]) / spacing)))
-            self._select_index(idx)
-        return True
-
-    def on_touch_up(self, touch):
-        if touch.uid != self._touch_uid: return False
-        touch.ungrab(self)
-        # A simple press must not jump to an unrelated absolute rail position.
-        self._touch_uid = None
-        self._touch_start = None; self._dragging = False
-        return True
-
-    def _pos_to_idx(self, y):
-        n = len(self._names); margin = dp(16)
-        track_h = max(1, self.height - margin * 2); segment = track_h / max(1, n - 1)
-        track_y = self.y + margin
-        return max(0, min(n - 1, round((y - track_y) / segment)))
+from utils.rotary import PAGE_ICONS, RotaryEncoder
 
 
 class MainLayout(FloatLayout):
@@ -140,34 +42,47 @@ class MainLayout(FloatLayout):
         from utils.skin import load_skin
         load_skin()
         self.sm = ScreenManager(transition=SlideTransition(duration=0.18))
-        self._screen_order = ["home", "archive", "cardio", "body", "stats", "ai"]
-
         screens = [
-            ("home", "CALENDAR\n日历", self._build_home),
-            ("archive", "ARCHIVE\n资料馆", self._build_archive),
-            ("cardio", "CARDIO\n有氧运动", self._build_cardio),
+            ("home", "TRAINING\n今日训练", self._build_home),
+            ("archive", "ARCHIVE\n资料馆", self._build_library),
             ("body", "BODY DATA\n身体数据", self._build_body),
             ("stats", "STATISTICS\n统计数据", self._build_stats),
-            ("ai", "AI ASSISTANT\nAI 助手", self._build_ai),
+            ("ai", "AI ASSISTANT\n健身助手", self._build_ai),
         ]
-        for name, title, builder in screens:
+        self._screen_order = [name for name, _, _ in screens]
+        self._screen_titles = {name: title for name, title, _ in screens}
+        for name, _, builder in screens:
             s = Screen(name=name)
-            box = BoxLayout(orientation="vertical")
-            box.add_widget(TopBar(title))
-            box.add_widget(builder())
-            s.add_widget(box)
+            s.add_widget(builder())
             self.sm.add_widget(s)
 
-        self.add_widget(self.sm)
-        self._page_bar = PageBar(self._screen_order, self.sm)
-        self.add_widget(self._page_bar)
+        self._page_selector = RotaryEncoder(self._preview_page, self._turn_page, value=1,
+                                            minimum=1, maximum=len(screens), select_on_tap=True,
+                                            icons=tuple(PAGE_ICONS[name] for name in self._screen_order))
+        self._topbar = TopBar(self._screen_titles[self.sm.current], self._page_selector)
+        layout = BoxLayout(orientation='vertical')
+        layout.add_widget(self._topbar)
+        layout.add_widget(self.sm)
+        self.add_widget(layout)
         self._boot_overlay = BootOverlay()
         self.add_widget(self._boot_overlay)
         Clock.schedule_once(lambda _dt: self._boot_overlay.finish(), 0.82)
-        # 切到资料馆/有氧页时才惰性刷新，避免每次完成训练重建大网格卡顿
+        # 切到资料馆时才刷新当前分类，避免训练操作重建大网格。
         self.sm.bind(current=self._on_screen_changed)
 
     def _on_screen_changed(self, _sm, name):
+        self._warmup.set_animation_visible(name == 'home')
+        if name != 'ai':
+            self._fitness_ai.end_exercise_guidance()
+        if name == 'home' and getattr(self, '_template_editor_draft', None) is not None:
+            editor = self._template_editor_draft
+            editor.reload_templates()
+            self.add_widget(editor)
+            self._template_editor_draft = None
+        self._page_selector.value = self._screen_order.index(name) + 1
+        self._page_selector.ticks = 0
+        self._page_selector._draw()
+        self._topbar.set_title(self._screen_titles[name])
         # 延迟到切页动画后刷新，避免占用动画帧
         pending = getattr(self, '_panel_refresh_event', None)
         if pending is not None:
@@ -176,10 +91,25 @@ class MainLayout(FloatLayout):
             lambda dt, n=name: self._refresh_panel_for(n) if self.sm.current == n else None, 0.25)
 
     def _refresh_panel_for(self, name):
-        if name == "archive" and hasattr(self, "_archive_panel"):
-            self._archive_panel._refresh()
-        elif name == "cardio" and hasattr(self, "_cardio_panel"):
-            self._cardio_panel._refresh()
+        if name == 'archive':
+            self._library_panels[self._library_view.current]._refresh()
+        elif name == 'stats':
+            self._stats_panel.refresh()
+        elif name == 'ai':
+            self._fitness_ai._refresh_calorie_bar()
+            self._fitness_ai._refresh_progress()
+
+    def _preview_page(self, ticks):
+        name = self._screen_order[self._page_selector.value - 1 + int(ticks)]
+        self._topbar.set_title(self._screen_titles[name])
+
+    def _turn_page(self, ticks):
+        if not ticks:
+            return
+        if self.sm.transition.is_active:
+            self.sm.transition.stop()
+        self.sm.transition.direction = 'left' if ticks > 0 else 'right'
+        self.sm.current = self._screen_order[self._page_selector.value - 1 + int(ticks)]
 
     def _build_home(self):
         root = BoxLayout(orientation="vertical",
@@ -205,26 +135,37 @@ class MainLayout(FloatLayout):
         status.add_widget(status_text)
         root.add_widget(status)
 
-        top_row = BoxLayout(orientation="horizontal",
-                            size_hint_y=None, height=dp(205),
-                            spacing=dp(theme.CARD_SPACING))
-        nuke_btn = NukeButton(size_hint=(1, 1))
-        nuke_btn.bind(on_release=lambda instance: self._do_nuke(instance))
-        nuke_box = BoxLayout(orientation="vertical", spacing=dp(2))
-        nuke_box.add_widget(nuke_btn)
-        nuke_lbl = Label(text="[color=ff5500][b]PROGRAM DEPLOY[/b][/color]  核弹部署", markup=True,
-                         color=theme.TEXT_MUTED,
-                         font_size=dp(theme.FONT_CAPTION), bold=True,
-                         halign="center", valign="middle",
-                         size_hint_y=None, height=dp(28))
-        nuke_lbl.bind(size=nuke_lbl.setter("text_size"))
-        nuke_box.add_widget(nuke_lbl)
+        top_row = BoxLayout(orientation="horizontal", spacing=dp(theme.CARD_SPACING))
+        nuke_box = BoxLayout(orientation="vertical", spacing=dp(4))
+        nuke_box.add_widget(Label(text='[color=ffae66]DEPLOY[/color] / 核弹部署', markup=True,
+                                  color=theme.TEXT_SECONDARY, font_size=dp(11), bold=True,
+                                  size_hint_y=None, height=dp(23)))
+        for caption, accent, symbol, action in [('顺序部署', theme.VFD_BLUE, 'next', self._deploy_next),
+                                                ('手选部署', theme.LED_RED, 'deploy', self._do_nuke),
+                                                ('修改模板', theme.VFD_ORANGE, 'create', self._edit_templates)]:
+            button = NukeButton(text=caption, color=accent, accent=accent, symbol=symbol)
+            button.bind(on_release=action)
+            nuke_box.add_widget(button)
+            if symbol == 'next':
+                self._rotation_badge = Label(color=accent, font_size=dp(11), bold=True,
+                                             size_hint=(None, None), size=(dp(26), dp(15)))
+                fx.surface(self._rotation_badge, 'glass', accent, cut=3)
+                button.add_widget(self._rotation_badge)
+
+                def position_badge(widget, *_):
+                    self._rotation_badge.right = widget.right - dp(5)
+                    self._rotation_badge.top = widget.top - dp(4)
+
+                button.bind(pos=position_badge, size=position_badge)
+                position_badge(button)
+                self._refresh_rotation_badge()
         nuke_holder = CardHolder(nuke_box, padding=7, bg=theme.PANEL, accent=theme.VFD_ORANGE)
         nuke_holder.size_hint_x = 0.32
         top_row.add_widget(nuke_holder)
 
         self._warmup = WarmupWidget(size_hint=(1, 1),
                                     on_complete=self._on_task_completed)
+        self._warmup.set_animation_visible(True)
         warmup_holder = CardHolder(self._warmup, padding=9, bg=theme.PANEL, accent=theme.VFD_ORANGE)
         warmup_holder.size_hint_x = 0.68
         top_row.add_widget(warmup_holder)
@@ -233,18 +174,12 @@ class MainLayout(FloatLayout):
         self._task_card = TaskCard()
         root.add_widget(self._task_card)
 
-        self._heatmap = CalendarHeatmap()
-        heatmap_holder = CardHolder(self._heatmap, padding=8, style='glass', accent=theme.VFD_CYAN)
-        root.add_widget(heatmap_holder)
-
         def apply_home_theme(*_):
             status.height = dp(30 if appearance.enhanced else 24)
             status.spacing = dp(8 if appearance.enhanced else 6)
             status_text.text = ("[color=33ccff]ONLINE[/color]   /   今日训练控制台"
                                 if appearance.enhanced else
                                 "[color=33ccff]SYSTEM ONLINE[/color]   今日训练控制台")
-            heatmap_holder._pad = dp(8 if appearance.enhanced else 6)
-            heatmap_holder._layout_child()
 
         appearance.bind(enhanced=apply_home_theme)
         apply_home_theme()
@@ -255,30 +190,125 @@ class MainLayout(FloatLayout):
         self._home_status_bg.size = widget.size
         self._home_status_line.rectangle = (*widget.pos, *widget.size)
 
-    def _build_archive(self):
-        self._archive_panel = ArchivePanel(self)
-        return self._archive_panel
-    def _build_cardio(self):
-        self._cardio_panel = ArchivePanel(
-            self,
-            item_types=["cardio", "warmup", "stretch"],
-            filters=_CATEGORY_FILTERS,
-            title="CARDIO / 有氧 · 热身 · 拉伸",
-        )
-        return self._cardio_panel
+    def _build_library(self):
+        from kivy.uix.screenmanager import NoTransition
+        self._library_view = ScreenManager(transition=NoTransition())
+        self._library_panels = {
+            'strength': ArchivePanel(self),
+            'cardio': ArchivePanel(self, item_types=['cardio', 'warmup', 'stretch'], filters=_CATEGORY_FILTERS,
+                                   title='CARDIO / 有氧 · 热身 · 拉伸'),
+        }
+        keys = BoxLayout(size_hint_y=None, height=dp(36), padding=[dp(8), 0], spacing=dp(6))
+        buttons = {}
+        for name, caption in [('strength', '力量动作'), ('cardio', '有氧 · 热身 · 拉伸')]:
+            screen = Screen(name=name)
+            screen.add_widget(self._library_panels[name])
+            self._library_view.add_widget(screen)
+            button = Button(text=caption, background_normal='', color=theme.TEXT_PRIMARY, font_size=dp(13))
+            button.bind(on_release=lambda _, selected=name: setattr(self._library_view, 'current', selected))
+            buttons[name] = button
+            keys.add_widget(button)
+
+        def update_tabs(_, selected):
+            for name, button in buttons.items():
+                button.background_color = theme.VFD_BLUE_DIM if name == selected else theme.PANEL_RAISED
+            if self.sm.current == 'archive':
+                self._library_panels[selected]._refresh()
+
+        self._library_view.bind(current=update_tabs)
+        update_tabs(self._library_view, self._library_view.current)
+        root = BoxLayout(orientation='vertical')
+        root.add_widget(keys)
+        root.add_widget(self._library_view)
+        return root
     def _build_body(self): return BodyPanel(self)
-    def _build_stats(self): return StatsPanel()
-    def _build_ai(self): return AIChatPanel()
+    def _build_stats(self):
+        self._stats_panel = StatsPanel()
+        return self._stats_panel
+    def _build_ai(self):
+        self._fitness_ai = AIChatPanel()
+        return self._fitness_ai
 
     def _do_nuke(self, btn):
-        is_first = not btn.nuked_today
-        if is_first:
-            db.add_nuke_marker(date.today().isoformat())
-            btn.nuked_today = True
-        popup = PlanPopup(on_confirm=lambda tid: self._on_plan_confirmed(btn, tid))
-        self.add_widget(popup)
+        choose_training_duration(lambda minutes: self.add_widget(
+            PlanPopup(on_confirm=lambda tid: self._on_plan_confirmed(btn, tid), training_minutes=minutes)))
+
+    def _deploy_next(self, btn):
+        template = next_training_template()
+        if template is None:
+            self._deployment_notice('没有可部署的推／拉／腿 A、B 模板。')
+            return
+
+        def deploy(minutes):
+            replace_today_plan(template_plan(template, minutes), rotation_template_id=template['id'])
+            self._refresh_rotation_badge()
+            self._on_plan_confirmed(btn, template['id'])
+            self._deployment_notice(f'已部署：{template["name"]} · {minutes} 分钟')
+
+        def choose_duration():
+            choose_training_duration(deploy)
+
+        if not any(not item['completed'] for item in db.get_today_plan()):
+            choose_duration()
+            return
+        body = BoxLayout(orientation='vertical', padding=dp(8), spacing=dp(6))
+        message = Label(text=f'今日计划仍有未完成动作。\n是否替换为「{template["name"]}」？')
+        message.bind(size=message.setter('text_size'))
+        body.add_widget(message)
+        controls = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(6))
+        popup = Popup(title='顺序部署', content=body, size_hint=(.88, None), height=dp(155))
+        for caption, action in [('取消', popup.dismiss), ('选择时长', lambda: (popup.dismiss(), choose_duration()))]:
+            key = Button(text=caption, background_normal='', background_color=theme.PANEL_RAISED)
+            key.bind(on_release=lambda _, callback=action: callback())
+            controls.add_widget(key)
+        body.add_widget(controls)
+        popup.open()
+
+    def _refresh_rotation_badge(self):
+        template = next_training_template()
+        self._rotation_badge.text = f'{ROTATION_ORDER.index(template["name"]) + 1}/6' if template else '—'
+
+    def _edit_templates(self, _button):
+        plan = db.get_today_plan()
+        template_id = next((item['template_id'] for item in plan if item.get('template_id') is not None), None)
+        if template_id is None and plan:
+            # Older deployments did not store a template ID. Only preselect an exact, unique match.
+            exercises = [(item['item_type'], item['exercise_name']) for item in plan]
+            matches = [template['id'] for template in db.get_templates()
+                       if any(item.get('phase') in (None, 'training') for item in template['items'])
+                       and exercises == [(item['type'], item['name']) for item in template_plan(template)
+                                         if item.get('phase') != 'warmup']]
+            if len(matches) == 1:
+                template_id = matches[0]
+        self.add_widget(PlanPopup(on_confirm=self._on_template_saved, edit_templates=True,
+                                  deployed_template_id=template_id, on_ai=self._open_template_assistant))
+
+    def _open_template_assistant(self, editor):
+        self._template_editor_draft = editor
+        self.remove_widget(editor)
+        self._turn_page(self._screen_order.index('ai') + 1 - self._page_selector.value)
+        self._fitness_ai.start_exercise_guidance()
+
+    def _on_template_saved(self, template_id):
+        if template_id == getattr(self, '_nuke_template_id', None):
+            # The running plan still has the old values; don't write those back over this edit.
+            self._nuke_template_id = None
+        self._refresh_rotation_badge()
+        self._deployment_notice('训练模板已保存。')
+
+    def on_assistant_template_updated(self, name):
+        active_id = getattr(self, '_nuke_template_id', None)
+        if any(t['id'] == active_id and t['name'] == name for t in db.get_templates()):
+            self._nuke_template_id = None
+        self._refresh_rotation_badge()
+
+    def _deployment_notice(self, text):
+        Popup(title='训练模板', content=Label(text=text), size_hint=(.86, None), height=dp(116)).open()
 
     def _on_plan_confirmed(self, btn, template_id=None):
+        today = date.today().isoformat()
+        if not db.is_date_nuked(today):
+            db.add_nuke_marker(today)
         self._nuke_template_id = template_id
         db.start_today_training_session()
         self.refresh_heatmap(); self._task_card.refresh()
@@ -336,7 +366,7 @@ class MainLayout(FloatLayout):
         self._nuke_template_id = None
 
     def refresh_heatmap(self):
-        if hasattr(self, "_heatmap"): self._heatmap.refresh()
+        if hasattr(self, '_stats_panel'): self._stats_panel.refresh_calendar()
         if hasattr(self, "_task_card"): self._task_card.refresh()
 
 
